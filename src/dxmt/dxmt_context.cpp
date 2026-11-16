@@ -17,6 +17,8 @@
  */
 
 #include "dxmt_context.hpp"
+#include "dxmt_native_interop.h"
+#include <mutex>
 #include "util_env.hpp"
 #include <string>
 #include <cstdio>
@@ -884,6 +886,51 @@ ArgumentEncodingContext::relayoutForMappedPass(const Rc<Texture> &target) {
                 (void *)from,(void *)rate_map_positions.handle,unsigned(done));
 }
 
+// Stay-warped foveation: the busiest render-target sizes of the last completed frame,
+// for DXMT_GUID_RATE_MAP_SCENE_SIZES on the device (d3d11_device.cpp).
+namespace {
+std::mutex scene_sizes_lock;
+DXMT_RATE_MAP_SCENE_SIZES scene_sizes_published = {};
+}
+void
+rateMapSceneSizes(DXMT_RATE_MAP_SCENE_SIZES *out) {
+  std::lock_guard<std::mutex> lock(scene_sizes_lock);
+  *out = scene_sizes_published;
+}
+
+void
+ArgumentEncodingContext::countSceneSize(const RenderEncoderData *render) {
+  static const bool enabled = !env::getEnvVar("DXMT_STAY_WARPED").empty();
+  if (!enabled) return;
+  if (frame_id_ != scene_sizes_frame_) {
+    if (!scene_sizes_.empty()) {
+      std::sort(scene_sizes_.begin(), scene_sizes_.end(), [](auto &a, auto &b) { return a.draws > b.draws; });
+      DXMT_RATE_MAP_SCENE_SIZES out = {};
+      out.frame = scene_sizes_frame_;
+      for (unsigned i = 0; i < 4 && i < scene_sizes_.size(); ++i)
+        out.sizes[i] = {scene_sizes_[i].width, scene_sizes_[i].height, scene_sizes_[i].draws, scene_sizes_[i].passes};
+      std::lock_guard<std::mutex> lock(scene_sizes_lock);
+      scene_sizes_published = out;
+    }
+    scene_sizes_.clear();
+    scene_sizes_frame_ = frame_id_;
+  }
+  if (render->render_target_count == 0 || render->tile_barrier_pso_key.raster_sample_count != 1) return;
+  uint32_t draws = 0;
+  for (auto cmd = reinterpret_cast<const wmtcmd_base *>(&render->cmd_head); cmd;
+       cmd = reinterpret_cast<const wmtcmd_base *>(const_cast<WMTMemoryPointer &>(cmd->next).get()))
+    if (cmd->type == WMTRenderCommandDraw || cmd->type == WMTRenderCommandDrawIndexed ||
+        cmd->type == WMTRenderCommandDrawIndirect || cmd->type == WMTRenderCommandDrawIndexedIndirect)
+      ++draws;
+  if (!draws) return;
+  for (auto &entry : scene_sizes_)
+    if (entry.width == render->render_target_width && entry.height == render->render_target_height) {
+      entry.draws += draws; ++entry.passes;
+      return;
+    }
+  scene_sizes_.push_back({render->render_target_width, render->render_target_height, draws, 1});
+}
+
 void
 ArgumentEncodingContext::endPass() {
   assert(encoder_current);
@@ -925,6 +972,7 @@ ArgumentEncodingContext::endPass() {
   }
   if(encoder_current->type==EncoderType::Render) {
     auto render=static_cast<RenderEncoderData *>(encoder_current);
+    countSceneSize(render);
     {
       // Same conditions as the mapped-position pass at encode time. Automatic
       // base foveation restores ordinary layout itself.

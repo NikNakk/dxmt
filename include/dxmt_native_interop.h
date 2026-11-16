@@ -122,3 +122,19 @@ static const GUID DXMT_GUID_SHARED_TEXTURE_BOOTSTRAP_NAME = {
 static const GUID DXMT_GUID_SHARED_FENCE_BOOTSTRAP_NAME = {
     0x8a1e78d5, 0x9762, 0x4f7a,
     {0xb0, 0xad, 0x1d, 0x62, 0xf6, 0xa4, 0x9d, 0x31}};
+
+/*
+ * Stay-warped foveation (DXMT_STAY_WARPED): the render-target sizes that took the most
+ * draws in the last completed frame, busiest first, read with the D3D11 device's
+ * GetPrivateData. A game that renders its scene below the output size (a screen
+ * percentage) draws it at the first entry's size, which a foveation map must match to
+ * be used. Entries with no draws are zero.
+ */
+struct DXMT_RATE_MAP_SCENE_SIZES {
+  UINT64 frame;
+  struct { UINT width, height, draws, passes; } sizes[4];
+};
+
+static const GUID DXMT_GUID_RATE_MAP_SCENE_SIZES = {
+    0x6d777872, 0x7363, 0x4e65,
+    {0x90, 0x02, 's', 'c', 'e', 'n', 'e', 0}};

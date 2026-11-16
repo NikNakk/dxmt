@@ -716,6 +716,14 @@ public:
 
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *pDataSize,
                                            void *pData) override {
+    if (guid == DXMT_GUID_RATE_MAP_SCENE_SIZES) {
+      if (!pDataSize) return E_INVALIDARG;
+      if (!pData) { *pDataSize = sizeof(DXMT_RATE_MAP_SCENE_SIZES); return S_OK; }
+      if (*pDataSize < sizeof(DXMT_RATE_MAP_SCENE_SIZES)) return DXGI_ERROR_MORE_DATA;
+      rateMapSceneSizes(static_cast<DXMT_RATE_MAP_SCENE_SIZES *>(pData));
+      *pDataSize = sizeof(DXMT_RATE_MAP_SCENE_SIZES);
+      return S_OK;
+    }
     return container_->GetPrivateData(guid, pDataSize, pData);
   }
 

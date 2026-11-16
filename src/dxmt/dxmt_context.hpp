@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include <vector>
 #include "dxmt_tbdr_audit.hpp"
 
 #include "Metal.hpp"
@@ -41,6 +42,8 @@
 
 #define DXMT_IMPLEMENT_ME __builtin_unreachable();
 #define DXMT_UNREACHABLE __builtin_unreachable();
+
+struct DXMT_RATE_MAP_SCENE_SIZES;
 
 namespace dxmt {
 
@@ -984,6 +987,11 @@ private:
 
   uint64_t seq_id_;
   uint64_t frame_id_;
+  // Stay-warped foveation: draws per render-target size in the frame being encoded.
+  struct SceneSizeCount { uint32_t width, height, draws, passes; };
+  std::vector<SceneSizeCount> scene_sizes_;
+  uint64_t scene_sizes_frame_ = 0;
+  void countSceneSize(const RenderEncoderData *render);
 
   struct chunk {
     void *ptr;
@@ -1113,5 +1121,9 @@ ArgumentEncodingContext::track<PipelineStage::Pixel>(GenericAccessTracker &track
     tracker.accessSharedFragment(currentEncoderId(), current_encoder->fence_wait, barrier_state);
   return;
 }
+
+// Stay-warped foveation: the busiest render-target sizes of the last completed frame
+// (dxmt_context.cpp); DXMT_RATE_MAP_SCENE_SIZES in dxmt_native_interop.h.
+void rateMapSceneSizes(::DXMT_RATE_MAP_SCENE_SIZES *out);
 
 } // namespace dxmt
