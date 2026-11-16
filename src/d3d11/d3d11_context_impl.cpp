@@ -4676,6 +4676,24 @@ public:
             render_target_array, base_candidate, encoder_argbuf_size = std::move(allocated_encoder_argbuf_size)](ArgumentEncodingContext &ctx) {
         auto pool = WMT::MakeAutoreleasePool();
         uint32_t dsv_planar_flags = DepthStencilPlanarFlags(dsv.PixelFormat);
+        // Stay-warped foveation: a mapped pass leaves its colour targets tagged with its map,
+        // but it draws over what they already hold. Under gaze foveation the map changes every
+        // frame, so a target loaded from the previous frame (or written ordinary, by compute)
+        // is rewritten into this pass's layout first.
+        static const bool relayout_targets = env::getEnvVar("DXMT_RATE_MAP_READ") == "1" &&
+            !env::getEnvVar("DXMT_STAY_WARPED").empty() && env::getEnvVar("DXMT_RATE_MAP_RELAYOUT") != "0";
+        if (relayout_targets && ctx.rate_map_positions) {
+          bool excluded = false;
+          for (auto &rtv : rtvs.span())
+            if (rtv.PixelFormat != WMTPixelFormatInvalid && rtv.Texture->external_storage) excluded = true;
+          if (!excluded && ctx.willMapRenderPass(false, rtvs.size(), dsv.Texture && (dsv_planar_flags & 1),
+                  dsv.Texture && (dsv_planar_flags & 2), dsv.Texture ? dsv.Texture->pixelFormat() : WMTPixelFormatInvalid,
+                  sample_count, render_target_array, render_target_width, render_target_height)) {
+            for (auto &rtv : rtvs.span())
+              if (rtv.PixelFormat != WMTPixelFormatInvalid)
+                ctx.relayoutForMappedPass(rtv.Texture);
+          }
+        }
         auto& info = *ctx.startRenderPass(dsv_planar_flags, dsv.ReadOnlyFlags, rtvs.size(), *encoder_argbuf_size.get());
 
         for (auto &rtv : rtvs.span()) {

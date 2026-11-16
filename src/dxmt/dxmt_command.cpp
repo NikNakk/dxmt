@@ -163,6 +163,140 @@ RateMapUnwarpContext::RateMapUnwarpContext(WMT::Device device, InternalCommandLi
   auto library = lib.getLibrary();
   vs_ = library.newFunction("vs_present_quad");
   fs_ = library.newFunction("fs_rate_map_unwarp");
+  fs_relayout_ = library.newFunction("fs_rate_map_relayout");
+}
+
+WMT::RenderPipelineState
+RateMapUnwarpContext::pipeline(
+    WMT::Reference<WMT::Function> &fs, std::unordered_map<uint32_t, WMT::Reference<WMT::RenderPipelineState>> &cache,
+    WMTPixelFormat format
+) {
+  if (!cache.contains(format)) {
+    WMT::Reference<WMT::Error> err;
+    WMTRenderPipelineInfo pipeline_info;
+    WMT::InitializeRenderPipelineInfo(pipeline_info);
+    pipeline_info.vertex_function = vs_;
+    pipeline_info.fragment_function = fs;
+    pipeline_info.colors[0].pixel_format = format;
+    pipeline_info.rasterization_enabled = true;
+    pipeline_info.input_primitive_topology = WMTPrimitiveTopologyClassTriangle;
+    cache.emplace(format, device_.newRenderPipelineState(pipeline_info, err));
+  }
+  return cache.at(format);
+}
+
+struct rate_map_relayout_desc {
+  uint32_t has_source_layout;
+};
+
+bool
+RateMapUnwarpContext::relayout(const Rc<Texture> &target, const WMT::Reference<WMT::Buffer> &tables) {
+  auto format = target->pixelFormat();
+  if (!fs_relayout_ || !tables || target->sampleCount() != 1 || target->miplevelCount() != 1 ||
+      target->arrayLength() != 1 || target->textureType() != WMTTextureType2D || !supports(format) ||
+      !(target->usage() & WMTTextureUsageRenderTarget)) {
+    static bool logged;
+    if (!std::exchange(logged, true))
+      WARN("Rate-map relayout refused: function=", unsigned(bool(fs_relayout_)), " samples=", target->sampleCount(),
+           " levels=", target->miplevelCount(), " layers=", target->arrayLength(), " format=", unsigned(format));
+    return false;
+  }
+  WMT::RenderPipelineState pso = pipeline(fs_relayout_, relayout_pso_cache_, format);
+  if (!pso)
+    return false;
+  auto width = target->width(), height = target->height();
+  if (!relayout_scratch_ || relayout_scratch_->width() != width || relayout_scratch_->height() != height ||
+      relayout_scratch_->pixelFormat() != format) {
+    WMTTextureInfo desc = {};
+    desc.width = width; desc.height = height; desc.depth = 1; desc.array_length = 1;
+    desc.type = WMTTextureType2D; desc.pixel_format = format; desc.mipmap_level_count = 1; desc.sample_count = 1;
+    desc.usage = WMTTextureUsage(WMTTextureUsageRenderTarget | WMTTextureUsageShaderRead);
+    desc.options = WMTResourceStorageModePrivate;
+    Rc<Texture> scratch = new Texture(desc, device_);
+    auto allocation = scratch->allocate(TextureAllocationFlag::GpuPrivate);
+    if (!allocation || !allocation->texture())
+      return false;
+    scratch->rename(std::move(allocation));
+    relayout_scratch_ = std::move(scratch);
+  }
+  // The target's texels as they are, then drawn back in the new layout.
+  ctx_.startBlitPass();
+  auto &copy = ctx_.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
+  copy.type = WMTBlitCommandCopyFromTextureToTexture;
+  copy.src = ctx_.access(target, 0, 0, ResourceAccess::Read);
+  copy.src_slice = 0; copy.src_level = 0; copy.src_origin = {0, 0, 0}; copy.src_size = {width, height, 1};
+  copy.dst = ctx_.access(relayout_scratch_, 0, 0, ResourceAccess::Write);
+  copy.dst_slice = 0; copy.dst_level = 0; copy.dst_origin = {0, 0, 0};
+  ctx_.endPass();
+
+  TextureViewDescriptor view_desc;
+  view_desc.type = WMTTextureType2D;
+  view_desc.format = format;
+  view_desc.firstMiplevel = 0;
+  view_desc.miplevelCount = 1;
+  view_desc.firstArraySlice = 0;
+  view_desc.arraySize = 1;
+  auto target_view = target->createView(view_desc);
+  auto scratch_view = relayout_scratch_->createView(view_desc);
+  auto &pass_info = *ctx_.startRenderPass(0, 0, 1, 0);
+  pass_info.rasterization_rate_map = {};
+  pass_info.rate_map_excluded = true;
+  // References keep both tables alive until the pass is encoded.
+  pass_info.rate_map_positions = target->rate_map_layout;
+  pass_info.rate_map_read = tables;
+  auto &color = pass_info.colors[0];
+  color.attachment = ctx_.access<PipelineStage::Pixel>(target, target_view, ResourceAccess::Write);
+  color.depth_plane = 0;
+  color.load_action = WMTLoadActionDontCare;
+  color.store_action = WMTStoreActionStore;
+  pass_info.tile_barrier_pso_key.color_formats[0] = format;
+  pass_info.render_target_width = width;
+  pass_info.render_target_height = height;
+  pass_info.render_target_array_length = 0;
+  pass_info.default_raster_sample_count = 1;
+  auto source = ctx_.access<PipelineStage::Pixel>(relayout_scratch_, scratch_view, ResourceAccess::Read).texture;
+
+  auto &setpso = ctx_.encodeRenderCommand<wmtcmd_render_setpso>();
+  setpso.type = WMTRenderCommandSetPSO;
+  setpso.pso = pso;
+  auto &setvp = ctx_.encodeRenderCommand<wmtcmd_render_setviewport>();
+  setvp.type = WMTRenderCommandSetViewport;
+  setvp.viewport = {0.0, 0.0, (double)width, (double)height, 0.0, 1.0};
+  auto &setscissor = ctx_.encodeRenderCommand<wmtcmd_render_setscissorrect>();
+  setscissor.type = WMTRenderCommandSetScissorRect;
+  setscissor.scissor_rect = {0, 0, width, height};
+  auto &settex = ctx_.encodeRenderCommand<wmtcmd_render_settexture>();
+  settex.type = WMTRenderCommandSetFragmentTexture;
+  settex.texture = source;
+  settex.index = 0;
+  auto bind = [&](WMT::Buffer buffer, unsigned index) {
+    auto &setbuf = ctx_.encodeRenderCommand<wmtcmd_render_setbuffer>();
+    setbuf.type = WMTRenderCommandSetFragmentBuffer;
+    setbuf.buffer = buffer.handle;
+    setbuf.index = index;
+    setbuf.offset = 0;
+  };
+  const bool has_source = bool(target->rate_map_layout);
+  bind(has_source ? WMT::Buffer(target->rate_map_layout) : WMT::Buffer(tables), kCustomBufferArgumentIndex0);
+  bind(WMT::Buffer(tables), kCustomBufferArgumentIndex2);
+  rate_map_relayout_desc desc{has_source ? 1u : 0u};
+  auto &setdesc = ctx_.encodeRenderCommand<wmtcmd_render_setbytes>();
+  setdesc.type = WMTRenderCommandSetFragmentBytes;
+  void *temp = ctx_.allocate_cpu_heap(sizeof(desc), 16);
+  memcpy(temp, &desc, sizeof(desc));
+  setdesc.bytes.set(temp);
+  setdesc.length = sizeof(desc);
+  setdesc.index = kCustomBufferArgumentIndex1;
+  auto &draw = ctx_.encodeRenderCommand<wmtcmd_render_draw>();
+  draw.type = WMTRenderCommandDraw;
+  draw.primitive_type = WMTPrimitiveTypeTriangle;
+  draw.vertex_start = 0;
+  draw.vertex_count = 3;
+  draw.base_instance = 0;
+  draw.instance_count = 1;
+  ctx_.endPass();
+  target->rate_map_layout = tables;
+  return true;
 }
 
 bool

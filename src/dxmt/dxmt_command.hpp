@@ -239,11 +239,18 @@ public:
       const Rc<Texture> &dst, uint32_t dst_level, uint32_t dst_slice, WMTOrigin dst_origin
   );
 
+  // Rewrites a single-sample colour target into the layout of `tables` (a map's
+  // rateMapInversePositions buffer) before a mapped pass loads it. Its contents may be
+  // ordinary or in another map's layout. No pass may be current.
+  bool relayout(const Rc<Texture> &target, const WMT::Reference<WMT::Buffer> &tables);
+
 private:
+  WMT::RenderPipelineState pipeline(WMT::Reference<WMT::Function> &fs, std::unordered_map<uint32_t, WMT::Reference<WMT::RenderPipelineState>> &cache, WMTPixelFormat format);
   ArgumentEncodingContext &ctx_;
   WMT::Device device_;
-  WMT::Reference<WMT::Function> vs_, fs_;
-  std::unordered_map<uint32_t, WMT::Reference<WMT::RenderPipelineState>> pso_cache_;
+  WMT::Reference<WMT::Function> vs_, fs_, fs_relayout_;
+  std::unordered_map<uint32_t, WMT::Reference<WMT::RenderPipelineState>> pso_cache_, relayout_pso_cache_;
+  Rc<Texture> relayout_scratch_;
 };
 
 class MTLFXMVScaleContext {

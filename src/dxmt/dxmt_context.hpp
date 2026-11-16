@@ -738,6 +738,11 @@ public:
   };
 
   void clearColor(Rc<Texture> &&texture, uint64_t viewId, unsigned arrayLength, WMTClearColor color);
+  // Stay-warped foveation: whether a render pass of this shape will be mapped, and the
+  // relayout of a colour target it loads (dxmt_context.cpp). No pass may be current.
+  bool willMapRenderPass(bool excluded, unsigned targets, bool depth, bool stencil, WMTPixelFormat depth_format,
+                         unsigned samples, unsigned layers, unsigned width, unsigned height);
+  void relayoutForMappedPass(const Rc<Texture> &target);
   void clearDepthStencil(
       Rc<Texture> &&texture, uint64_t viewId, unsigned arrayLength, unsigned flag, float depth, uint8_t stencil
   );

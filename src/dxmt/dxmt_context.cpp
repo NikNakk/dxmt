@@ -550,6 +550,11 @@ ArgumentEncodingContext::clearColor(Rc<Texture> &&texture, uint64_t viewId, unsi
   encoder_current = encoder_info;
 
   encoder_info->attachment = access(texture, viewId, ResourceAccess::Write);
+  // Uniform contents read the same in any layout. Tagging them with the current map spares
+  // a relayout when a mapped pass draws over the clear.
+  static const bool rate_map_read = env::getEnvVar("DXMT_RATE_MAP_READ") == "1";
+  if (rate_map_read && texture->miplevelCount() == 1 && texture->arrayLength() == 1 && texture->sampleCount() == 1)
+    texture->rate_map_layout = rate_map_positions;
 
   currentFrameStatistics().clear_pass_count++;
 
@@ -827,26 +832,56 @@ ArgumentEncodingContext::prepareStayWarped() {
 }
 
 // A render pass whose attachments end up in its rate map's physical layout.
-// Depth/MSAA only under the explicit attachment diagnostic.
+// Depth/MSAA only under the explicit attachment diagnostic. depth_format is the depth
+// texture's format when there is depth; stencil means stencil on that same texture.
 static bool
-rateMapLayoutPass(const RenderEncoderData *data) {
+rateMapLayoutPass(bool positions, bool excluded, unsigned targets, bool depth, bool stencil, WMTPixelFormat depth_format,
+                  unsigned samples, unsigned layers, unsigned width, unsigned height, WMTSize logical) {
   static const bool attachment_probe=env::getEnvVar("DXMT_RATE_MAP_ATTACHMENT_PROBE")=="1";
   // The automatic stereo profile also maps multi-target and two-layer (one per eye)
   // passes and declines swapchain passes.
   static const bool stay_warped=!env::getEnvVar("DXMT_STAY_WARPED").empty();
   static const unsigned max_layers=[]{auto v=env::getEnvVar("DXMT_STAY_WARPED_LAYERS");return v.empty()?2u:unsigned(std::strtoul(v.c_str(),nullptr,10));}();
-  const bool attachment_supported=(!data->depth.attachment && !data->stencil.attachment &&
-      data->tile_barrier_pso_key.raster_sample_count==1) ||
-      (attachment_probe && data->depth.attachment &&
-       ((!data->stencil.attachment && data->depth.attachment->allocation->descriptor->pixelFormat()==WMTPixelFormatDepth32Float) ||
-        (data->depth.attachment==data->stencil.attachment && data->depth.attachment->allocation->descriptor->pixelFormat()==WMTPixelFormatDepth32Float_Stencil8)) &&
-       (data->tile_barrier_pso_key.raster_sample_count==1 || data->tile_barrier_pso_key.raster_sample_count==2 ||
-        data->tile_barrier_pso_key.raster_sample_count==4 || (stay_warped && max_layers>1 && data->tile_barrier_pso_key.raster_sample_count==8)));
-  if(data->rate_map_excluded) return false;
-  return data->rate_map_positions &&
-      (data->render_target_count==1 || (stay_warped && data->render_target_count>1) || (attachment_probe && data->render_target_count==0 && data->depth.attachment)) &&
-      attachment_supported && data->render_target_array_length<=(stay_warped ? max_layers : 1) &&
-      data->render_target_width==data->rate_map_logical_size.width && data->render_target_height==data->rate_map_logical_size.height;
+  const bool attachment_supported=(!depth && !stencil && samples==1) ||
+      (attachment_probe && depth &&
+       ((!stencil && depth_format==WMTPixelFormatDepth32Float) || (stencil && depth_format==WMTPixelFormatDepth32Float_Stencil8)) &&
+       (samples==1 || samples==2 || samples==4 || (stay_warped && max_layers>1 && samples==8)));
+  if(excluded) return false;
+  return positions &&
+      (targets==1 || (stay_warped && targets>1) || (attachment_probe && targets==0 && depth)) &&
+      attachment_supported && layers<=(stay_warped ? max_layers : 1) && width==logical.width && height==logical.height;
+}
+
+static bool
+rateMapLayoutPass(const RenderEncoderData *data) {
+  const bool depth=bool(data->depth.attachment), stencil=bool(data->stencil.attachment);
+  // Stencil maps only on the depth texture itself.
+  if(stencil && data->stencil.attachment!=data->depth.attachment) return false;
+  return rateMapLayoutPass(bool(data->rate_map_positions),data->rate_map_excluded,data->render_target_count,depth,stencil,
+      depth?data->depth.attachment->allocation->descriptor->pixelFormat():WMTPixelFormatInvalid,
+      data->tile_barrier_pso_key.raster_sample_count,data->render_target_array_length,
+      data->render_target_width,data->render_target_height,data->rate_map_logical_size);
+}
+
+bool
+ArgumentEncodingContext::willMapRenderPass(bool excluded, unsigned targets, bool depth, bool stencil, WMTPixelFormat depth_format,
+                                           unsigned samples, unsigned layers, unsigned width, unsigned height) {
+  if(!stay_warped_ready) prepareStayWarped();
+  return rateMapLayoutPass(bool(rate_map_positions),excluded,targets,depth,stencil,depth_format,samples,layers,width,height,
+                           rate_map_logical_size);
+}
+
+// Before a mapped pass loads a colour target holding another layout (ordinary, or an
+// earlier gaze map's), rewrite it into the pass's layout, so that what the pass leaves
+// undrawn or blends over is in the layout its tag will claim.
+void
+ArgumentEncodingContext::relayoutForMappedPass(const Rc<Texture> &target) {
+  if(!rate_map_positions || target->rate_map_layout.handle==rate_map_positions.handle) return;
+  const auto from=target->rate_map_layout.handle;
+  bool done=rate_map_unwarp_cmd.relayout(target,rate_map_positions);
+  if(layoutAuditFrame(currentFrameId()))
+    layoutAudit("relayout frame=%llu resource=%p from=%p to=%p done=%u",(unsigned long long)currentFrameId(),target.ptr(),
+                (void *)from,(void *)rate_map_positions.handle,unsigned(done));
 }
 
 void
