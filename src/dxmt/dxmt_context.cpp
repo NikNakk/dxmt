@@ -456,8 +456,16 @@ ArgumentEncodingContext::encodeShaderResources(
           encoded_buffer[arg.StructurePtrOffset] = access<stage>(uav.texture, viewIdChecked, access_flags).gpuResourceID;
           encoded_buffer[arg.StructurePtrOffset + 1] = TextureMetadata(uav.texture->arrayLength(viewIdChecked), 0);
           if (layoutAuditFrame(currentFrameId()))
-            layoutAudit("bind frame=%llu encoder=%llu stage=%u kind=uav slot=%u resource=%p", (unsigned long long)currentFrameId(),
-                        (unsigned long long)(encoder_current ? encoder_current->id : 0), unsigned(stage), unsigned(arg.SM50BindingSlot), uav.texture.ptr());
+            layoutAudit("bind frame=%llu encoder=%llu stage=%u kind=uav slot=%u resource=%p write=%u layout=%u", (unsigned long long)currentFrameId(),
+                        (unsigned long long)(encoder_current ? encoder_current->id : 0), unsigned(stage), unsigned(arg.SM50BindingSlot), uav.texture.ptr(),
+                        unsigned(write), unsigned(bool(uav.texture->rate_map_layout)));
+          // A shader writes UAVs at logical coordinates (SV_Position is translated in a mapped
+          // pass, and compute has no map), so what it writes is in ordinary layout. A layout
+          // tag left from an earlier mapped render pass would send later reads through the
+          // map: UE4 under gaze foveation writes a 5600x2856 lighting target from compute,
+          // and its stale tag sampled the wrong eye.
+          if (write && uav.texture->rate_map_layout)
+            uav.texture->rate_map_layout = {};
           makeResident<stage, kind>(uav.texture.ptr(), viewIdChecked, read, write);
         } else {
           encoded_buffer[arg.StructurePtrOffset] = 0;
