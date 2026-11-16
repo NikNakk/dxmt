@@ -873,9 +873,12 @@ ArgumentEncodingContext::endPass() {
   }
   if(encoder_current->type==EncoderType::Render && layoutAuditFrame(currentFrameId())) {
     auto render=static_cast<RenderEncoderData *>(encoder_current);
-    layoutAudit("pass frame=%llu encoder=%llu width=%u height=%u colors=%u samples=%u depth=%u mapped=%u",(unsigned long long)currentFrameId(),
+    layoutAudit("pass frame=%llu encoder=%llu width=%u height=%u colors=%u samples=%u depth=%u mapped=%u positions=%p read=%p read2=%p target0=%p target0_layout=%p after_clear=%u",(unsigned long long)currentFrameId(),
         (unsigned long long)render->id,render->render_target_width,render->render_target_height,unsigned(render->render_target_count),
-        unsigned(render->tile_barrier_pso_key.raster_sample_count),unsigned(bool(render->depth.attachment)),unsigned(!base_target && rateMapLayoutPass(render)));
+        unsigned(render->tile_barrier_pso_key.raster_sample_count),unsigned(bool(render->depth.attachment)),unsigned(!base_target && rateMapLayoutPass(render)),
+        (void *)render->rate_map_positions.handle,(void *)render->rate_map_read.handle,(void *)render->rate_map_read2.handle,
+        render->rate_map_targets[0].ptr(),render->rate_map_targets[0]?(void *)render->rate_map_targets[0]->rate_map_layout.handle:nullptr,
+        unsigned(encoder_last && encoder_last->type==EncoderType::Clear));
   }
   if(encoder_current->type==EncoderType::Render) {
     auto render=static_cast<RenderEncoderData *>(encoder_current);

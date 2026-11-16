@@ -233,7 +233,11 @@ public:
       positions=WMT::Reference<WMT::Buffer>(buffer);
     }
     InvalidateCurrentPass(true);
-    EmitST([map = std::move(retained),positions=std::move(positions),logical](ArgumentEncodingContext &enc) mutable {
+    EmitST([map = std::move(retained),positions=std::move(positions),logical,caller=(unsigned long)GetCurrentThreadId()](ArgumentEncodingContext &enc) mutable {
+      if (layoutAuditFrame(enc.currentFrameId()))
+        layoutAudit("map frame=%llu map=%p positions=%p logical=%ux%u thread=%lu", (unsigned long long)enc.currentFrameId(),
+                    (void *)map.handle, (void *)positions.handle, unsigned(logical.width), unsigned(logical.height),
+                    caller);
       enc.rasterization_rate_map = std::move(map);
       enc.rate_map_positions=std::move(positions);enc.rate_map_logical_size=logical;
     });

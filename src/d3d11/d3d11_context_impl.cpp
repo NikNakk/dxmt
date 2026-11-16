@@ -4102,6 +4102,13 @@ public:
         EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
           auto src_format = src_->pixelFormat();
           auto dst_format = dst_->pixelFormat();
+          if (layoutAuditFrame(enc.currentFrameId()))
+            layoutAudit("copy frame=%llu src=%p %ux%u layout=%p box=%u,%u+%ux%u slice=%u dst=%p %ux%u layout=%p at=%u,%u slice=%u swapchain=%u rt=%u",
+                (unsigned long long)enc.currentFrameId(), src_.ptr(), src_->width(), src_->height(), (void *)src_->rate_map_layout.handle,
+                unsigned(cmd.SrcOrigin.x), unsigned(cmd.SrcOrigin.y), unsigned(cmd.SrcSize.width), unsigned(cmd.SrcSize.height),
+                unsigned(cmd.Src.ArraySlice), dst_.ptr(), dst_->width(), dst_->height(), (void *)dst_->rate_map_layout.handle,
+                unsigned(cmd.DstOrigin.x), unsigned(cmd.DstOrigin.y), unsigned(cmd.Dst.ArraySlice), unsigned(bool(dst_->external_storage)),
+                unsigned(bool(dst_->usage() & WMTTextureUsageRenderTarget)));
           if (src_->rate_map_layout && dst_.ptr() != src_.ptr()) {
             // Stay-warped source. The compositor reads swapchain images outside DXMT, so a
             // copy into one resamples to the ordinary layout; any other whole-image copy is
