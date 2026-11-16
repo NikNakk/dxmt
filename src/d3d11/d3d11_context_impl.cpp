@@ -4120,6 +4120,23 @@ public:
                        !cmd.DstOrigin.y && cmd.SrcSize.width == src_->width() && cmd.SrcSize.height == src_->height() &&
                        dst_->width() == src_->width() && dst_->height() == src_->height()) {
               dst_->rate_map_layout = src_->rate_map_layout;
+            } else if (dst_->usage() & WMTTextureUsageRenderTarget) {
+              // Part of a warped image (UEVR copies each eye's half of the engine's
+              // double-wide target into its own texture): a destination of another size
+              // cannot carry the layout, so resample it as for a swapchain image.
+              enc.endPass();
+              bool done = enc.rate_map_unwarp_cmd.copy(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, cmd.SrcOrigin, cmd.SrcSize,
+                                                       dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, cmd.DstOrigin);
+              enc.startBlitPass();
+              if (done)
+                return;
+              static bool warned;
+              if (!std::exchange(warned, true))
+                WARN("Rate-map copy: part of a warped source copied without resampling");
+            } else {
+              static bool warned;
+              if (!std::exchange(warned, true))
+                WARN("Rate-map copy: part of a warped source copied to a texture that cannot be drawn to");
             }
           } else if (dst_->rate_map_layout && !cmd.Dst.MipLevel && !cmd.DstOrigin.x && !cmd.DstOrigin.y &&
                      cmd.SrcSize.width == dst_->width() && cmd.SrcSize.height == dst_->height()) {

@@ -173,6 +173,16 @@ RateMapUnwarpContext::supports(WMTPixelFormat format) {
   case WMTPixelFormatRGB10A2Unorm:
   case WMTPixelFormatRGBA16Float:
   case WMTPixelFormatRG11B10Float:
+  // Any filterable, non-integer colour format: the shader samples and writes float4.
+  case WMTPixelFormatBGR10A2Unorm:
+  case WMTPixelFormatRGBA16Unorm:
+  case WMTPixelFormatRGBA32Float:
+  case WMTPixelFormatRG16Float:
+  case WMTPixelFormatRG16Unorm:
+  case WMTPixelFormatR16Float:
+  case WMTPixelFormatR16Unorm:
+  case WMTPixelFormatRG8Unorm:
+  case WMTPixelFormatR8Unorm:
     return true;
   default:
     return false;
