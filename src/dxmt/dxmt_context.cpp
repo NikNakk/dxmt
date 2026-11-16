@@ -376,11 +376,17 @@ ArgumentEncodingContext::encodeShaderResources(
               (unsigned long long)bound_view.texture.handle, unsigned(viewIdChecked));
           uint32_t array_length = srv.texture->arrayLength(viewIdChecked);
           if ((stage == PipelineStage::Pixel || stage == PipelineStage::Compute) && srv.texture->rate_map_layout) {
-            // One read layout per pass in this experiment; others stay untranslated.
+            // Two read layouts per pass: gaze foveation makes a new map as the gaze moves, so a
+            // pass can read this frame's target and one rendered under an earlier map (a
+            // temporal history). A third stays untranslated.
             auto &read = stage == PipelineStage::Compute ? static_cast<ComputeEncoderData *>(encoder_current)->rate_map_read
                                                          : currentRenderEncoder()->rate_map_read;
+            auto &read2 = stage == PipelineStage::Compute ? static_cast<ComputeEncoderData *>(encoder_current)->rate_map_read2
+                                                          : currentRenderEncoder()->rate_map_read2;
             if (!read)
               read = srv.texture->rate_map_layout;
+            else if (!read2 && read.handle != srv.texture->rate_map_layout.handle)
+              read2 = srv.texture->rate_map_layout;
             static const unsigned long warp_debug = std::strtoul(env::getEnvVar("DXMT_STAY_WARPED_DEBUG").c_str(), nullptr, 10);
             if (read.handle == srv.texture->rate_map_layout.handle && !(warp_debug & 2)) {
               array_length |= 0x80000000u;
@@ -392,8 +398,10 @@ ArgumentEncodingContext::encodeShaderResources(
                   array_length |= 0x40000000u;
               }
             }
-            else if (read.handle != srv.texture->rate_map_layout.handle)
-              WARN("Rate-map read: second layout in one pass left untranslated");
+            else if (read2.handle == srv.texture->rate_map_layout.handle && !(warp_debug & 2))
+              array_length |= 0xa0000000u;
+            else if (read.handle != srv.texture->rate_map_layout.handle && read2.handle != srv.texture->rate_map_layout.handle)
+              WARN("Rate-map read: third layout in one pass left untranslated");
             if (sceneTraceEnabled())
               sceneTrace("rate_map_read encoder=%llu stage=%u slot=%u translated=%u", (unsigned long long)encoder_current->id,
                          unsigned(stage), unsigned(arg.SM50BindingSlot), unsigned(array_length >> 31));
@@ -1435,6 +1443,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       static const unsigned long warp_debug=std::strtoul(env::getEnvVar("DXMT_STAY_WARPED_DEBUG").c_str(),nullptr,10);
       if(position_mode) encoder.setFragmentBuffer(mapped_position && !(warp_debug&1) ? WMT::Buffer(data->rate_map_positions) : WMT::Buffer(dummy_cbuffer_),0,SM50_BINDING_INDEX_RATE_MAP_POSITION);
       if(position_mode) encoder.setFragmentBuffer(data->rate_map_read ? WMT::Buffer(data->rate_map_read) : WMT::Buffer(dummy_cbuffer_),0,SM50_BINDING_INDEX_RATE_MAP_READ);
+      if(position_mode) encoder.setFragmentBuffer(data->rate_map_read2 ? WMT::Buffer(data->rate_map_read2) : WMT::Buffer(dummy_cbuffer_),0,SM50_BINDING_INDEX_RATE_MAP_READ2);
       encoder.setFragmentBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_CONSTANT_BUFFER);
       encoder.setFragmentBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE);
       if (data->use_geometry || data->use_tessellation) {
@@ -1539,6 +1548,9 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       if(compute_read_mode) {
         setcmd.buffer = data->rate_map_read ? WMT::Buffer(data->rate_map_read) : WMT::Buffer(dummy_cbuffer_);
         setcmd.index = SM50_BINDING_INDEX_RATE_MAP_READ;
+        encoder.encodeCommands((const wmtcmd_compute_nop *)&setcmd);
+        setcmd.buffer = data->rate_map_read2 ? WMT::Buffer(data->rate_map_read2) : WMT::Buffer(dummy_cbuffer_);
+        setcmd.index = SM50_BINDING_INDEX_RATE_MAP_READ2;
         encoder.encodeCommands((const wmtcmd_compute_nop *)&setcmd);
       }
       encoder.encodeCommands(&data->cmd_head);
@@ -1981,7 +1993,7 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
   if (r0->rasterization_rate_map.handle != r1->rasterization_rate_map.handle)
     return reject(tbdr_audit.merge_map);
   if(r0->rate_map_positions.handle!=r1->rate_map_positions.handle) return reject(tbdr_audit.merge_map);
-  if(r0->rate_map_read.handle!=r1->rate_map_read.handle) return reject(tbdr_audit.merge_map);
+  if(r0->rate_map_read.handle!=r1->rate_map_read.handle||r0->rate_map_read2.handle!=r1->rate_map_read2.handle) return reject(tbdr_audit.merge_map);
   // FIXME: it can be different?
   if (r0->render_target_count != r1->render_target_count)
     return reject(tbdr_audit.merge_layout);

@@ -219,6 +219,8 @@ struct context {
   SM50_SHADER_METAL_VERSION metal_version;
   // Pixel stage only: forward tables of the map whose layout sampled targets use.
   uint32_t rate_map_read_argument = ~0u;
+  // The second map's tables (SM50_BINDING_INDEX_RATE_MAP_READ2), chosen per texture.
+  uint32_t rate_map_read2_argument = ~0u;
   bool rate_map_read_specialized = false;
   std::array<uint32_t, 4> rate_map_read_slots = {~0u, ~0u, ~0u, ~0u};
 };

@@ -206,7 +206,8 @@ struct RenderEncoderData : EncoderData {
   std::array<Rc<Texture>, 8> rate_map_targets;
   Rc<Texture> rate_map_depth_target;
   bool rate_map_excluded = false;
-  WMT::Reference<WMT::Buffer> rate_map_read;
+  // A second read layout (SM50_BINDING_INDEX_RATE_MAP_READ2): a target rendered under another map.
+  WMT::Reference<WMT::Buffer> rate_map_read, rate_map_read2;
   std::array<uint32_t, 4> current_read_slots = {};
   ResourceReadFactory resource_read_factory;
   WMT::RenderPipelineState resource_read_full_pso = {};
@@ -242,7 +243,7 @@ struct RenderEncoderData : EncoderData {
 };
 
 struct ComputeEncoderData : EncoderData {
-  WMT::Reference<WMT::Buffer> rate_map_read;
+  WMT::Reference<WMT::Buffer> rate_map_read, rate_map_read2;
   WMT::Reference<WMT::Buffer> base_foveation_forward;
   WMT::Reference<WMT::ComputePipelineState> base_foveation_pipeline;
 

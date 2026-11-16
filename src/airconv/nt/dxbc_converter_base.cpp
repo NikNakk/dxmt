@@ -1571,15 +1571,27 @@ Converter::RateMapMapped(llvm::Value *Metadata) {
   return ir.CreateICmpSLT(Metadata, llvm::ConstantInt::get(Metadata->getType(), 0));
 }
 
+// The tables a mapped texture is read through: the pass's first read layout, or with
+// the third metadata bit its second (a target rendered under an earlier map, such as a
+// temporal history while gaze foveation moves the map).
+llvm::Value *
+Converter::RateMapTable(llvm::Value *Metadata) {
+  auto First = ctx.function->getArg(ctx.rate_map_read_argument);
+  if (ctx.rate_map_read2_argument == ~0u)
+    return First;
+  auto Second = ir.CreateICmpNE(ir.CreateAnd(Metadata, llvm::ConstantInt::get(Metadata->getType(), 1ull << 61)),
+                                llvm::ConstantInt::get(Metadata->getType(), 0));
+  return ir.CreateSelect(Second, ctx.function->getArg(ctx.rate_map_read2_argument), First);
+}
+
 // Logical pixel coordinates (or normalized coordinates) to the map's physical
 // layout. Buffer: physical w/h, logical w/h, inverse tables, then per-axis
 // physical positions of each logical pixel boundary. Only emitted inside the
 // mapped branch, so the dummy binding of an ordinary pass is never indexed.
 llvm::Value *
-Converter::RateMapPhysical(llvm::Value *Logical, bool Normalized) {
+Converter::RateMapPhysical(llvm::Value *Logical, bool Normalized, llvm::Value *Table) {
   auto FloatTy = air.getFloatTy();
   auto IntTy = air.getIntTy();
-  auto Table = ctx.function->getArg(ctx.rate_map_read_argument);
   auto Load = [&](llvm::Value *Index) { return ir.CreateLoad(FloatTy, ir.CreateGEP(FloatTy, Table, Index)); };
   auto Const = [&](float Value) { return llvm::ConstantFP::get(FloatTy, Value); };
   auto Clamp = [&](llvm::Value *Value, llvm::Value *Low, llvm::Value *High) {
@@ -1615,10 +1627,9 @@ Converter::RateMapPhysical(llvm::Value *Logical, bool Normalized) {
 
 // Integer loads use a per-pixel table: one read per axis, no interpolation.
 llvm::Value *
-Converter::RateMapTexelTable(llvm::Value *Address) {
+Converter::RateMapTexelTable(llvm::Value *Address, llvm::Value *Table) {
   auto FloatTy = air.getFloatTy();
   auto IntTy = air.getIntTy();
-  auto Table = ctx.function->getArg(ctx.rate_map_read_argument);
   auto Load = [&](llvm::Value *Index) { return ir.CreateLoad(FloatTy, ir.CreateGEP(FloatTy, Table, Index)); };
   llvm::Value *Size[4];
   for (unsigned i = 0; i < 4; i++)
@@ -1665,7 +1676,8 @@ Converter::RateMapBranch(llvm::Value *Original, llvm::Value *Metadata, bool Norm
   auto Join = llvm::BasicBlock::Create(ctx.llvm, "rate_map_read_join", ctx.function);
   ir.CreateCondBr(Mapped, Translate, Join);
   ir.SetInsertPoint(Translate);
-  llvm::Value *Translated = Normalized ? RateMapPhysical(Original, true) : RateMapTexelTable(Original);
+  auto Table = RateMapTable(Metadata);
+  llvm::Value *Translated = Normalized ? RateMapPhysical(Original, true, Table) : RateMapTexelTable(Original, Table);
   auto End = ir.GetInsertBlock();
   ir.CreateBr(Join);
   ir.SetInsertPoint(Join);

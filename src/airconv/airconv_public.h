@@ -33,6 +33,8 @@ enum SM50_BINDING_INDEX: uint32_t {
   SM50_BINDING_INDEX_ARGUMENT_TABLE2 = 7,
   SM50_BINDING_INDEX_RATE_MAP_POSITION = 8,
   SM50_BINDING_INDEX_RATE_MAP_READ = 9,
+  // A second map's tables, for a pass that also reads a target rendered under another map.
+  SM50_BINDING_INDEX_RATE_MAP_READ2 = 10,
 
   SM50_BINDING_INDEX_ROOT_ARGUMENTS = 0,
   SM50_BINDING_INDEX_STATIC_SAMPLERS = 1,
@@ -242,7 +244,8 @@ enum SM50_SHADER_FLAG {
   SM50_SHADER_FLAG_DEFUSE_FMA = 1 << 1,
   SM50_SHADER_FLAG_RATE_MAP_POSITION = 1 << 2,
   // Separate bit so variants cached before read translation are never reused.
-  SM50_SHADER_FLAG_RATE_MAP_READ = 1 << 9, // bits 3 to 8 were earlier versions (6: no array reads)
+  // Bits 3 to 9 were earlier versions (6: no array reads; 9: one read layout per pass).
+  SM50_SHADER_FLAG_RATE_MAP_READ = 1 << 10,
 };
 
 struct SM50_SHADER_COMMON_DATA {

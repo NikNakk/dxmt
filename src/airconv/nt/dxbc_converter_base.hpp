@@ -461,15 +461,17 @@ public:
 
   llvm::Value *
   DecodeTextureArrayLength(llvm::Value *Metadata) {
-    // The top bit marks a target whose contents are in a rate map's physical layout.
-    return ir.CreateAnd(ir.CreateTrunc(ir.CreateLShr(Metadata, 32uLL), air.getIntTy()), 0x3fffffffu);
+    // The top three bits are rate-map read flags: physical layout, the pass's own map,
+    // and the pass's second read layout.
+    return ir.CreateAnd(ir.CreateTrunc(ir.CreateLShr(Metadata, 32uLL), air.getIntTy()), 0x1fffffffu);
   }
 
   /* Reads of render targets left in rasterization-rate-map layout */
   llvm::Value *RateMapMapped(llvm::Value *Metadata);
-  llvm::Value *RateMapPhysical(llvm::Value *Logical, bool Normalized);
+  llvm::Value *RateMapTable(llvm::Value *Metadata);
+  llvm::Value *RateMapPhysical(llvm::Value *Logical, bool Normalized, llvm::Value *Table);
   llvm::Value *RateMapBranch(llvm::Value *Original, llvm::Value *Metadata, bool Normalized, bool OwnPixel = false, int Mode = -1);
-  llvm::Value *RateMapTexelTable(llvm::Value *Address);
+  llvm::Value *RateMapTexelTable(llvm::Value *Address, llvm::Value *Table);
   // A temp register known to hold int(SV_Position.xy) within the current block.
   uint32_t pixel_coord_temp = ~0u;
   void ResetBlockState() { pixel_coord_temp = ~0u; }
