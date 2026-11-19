@@ -915,7 +915,12 @@ ArgumentEncodingContext::countSceneSize(const RenderEncoderData *render) {
     scene_sizes_.clear();
     scene_sizes_frame_ = frame_id_;
   }
-  if (render->render_target_count == 0 || render->tile_barrier_pso_key.raster_sample_count != 1) return;
+  // The explicit depth/MSAA path can foveate multisampled scene targets too.
+  // Omitting them here prevents the runtime-map provider from ever following
+  // their size, even though the render pass itself supports the map.
+  static const bool attachment_probe = env::getEnvVar("DXMT_RATE_MAP_ATTACHMENT_PROBE") == "1";
+  if (render->render_target_count == 0 ||
+      (render->tile_barrier_pso_key.raster_sample_count != 1 && !attachment_probe)) return;
   uint32_t draws = 0;
   for (auto cmd = reinterpret_cast<const wmtcmd_base *>(&render->cmd_head); cmd;
        cmd = reinterpret_cast<const wmtcmd_base *>(const_cast<WMTMemoryPointer &>(cmd->next).get()))
