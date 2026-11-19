@@ -15,6 +15,9 @@
 #include "../winemetal_thunks.h"
 #include "../airconv_thunks.h"
 #include "winemetal_fixed_psvr2_profile.h"
+#ifdef THRESHOLD_SHARED_FOVEATION
+#include <threshold_foveation.h>
+#endif
 
 typedef int NTSTATUS;
 #define STATUS_SUCCESS 0
@@ -29,6 +32,41 @@ execute_on_main(dispatch_block_t block) {
   }
 }
 
+#ifdef THRESHOLD_SHARED_FOVEATION
+static NTSTATUS
+_MTLDevice_retainRasterizationRateMap(void *args) {
+  struct unixcall_mtldevice_retainobject *params = args;
+  params->ret = 0;
+  struct tf_metal_map_info info;
+  if (tf_abi_version() != TF_ABI_VERSION ||
+      tf_metal_get_map_info((void *)params->object, 0, &info) || info.layer_count != 1)
+    return STATUS_SUCCESS;
+  id<MTLRasterizationRateMap> map = (id<MTLRasterizationRateMap>)params->object;
+  if (map.device != (id<MTLDevice>)params->device) return STATUS_SUCCESS;
+  if (params->info.ptr) {
+    const struct WMTSize *size = params->info.ptr;
+    if (info.logical_width != size->width || info.logical_height != size->height)
+      return STATUS_SUCCESS;
+  }
+  params->ret = (obj_handle_t)[map retain];
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLDevice_rateMapInversePositions(void *args) {
+  struct unixcall_rate_map_inverse_positions *p = args;
+  p->ret = 0;
+  struct tf_metal_map_info info;
+  if (tf_abi_version() != TF_ABI_VERSION ||
+      tf_metal_get_map_info((void *)p->map, 0, &info) || info.layer_count != 1)
+    return STATUS_SUCCESS;
+  id<MTLRasterizationRateMap> map = (id<MTLRasterizationRateMap>)p->map;
+  if (map.device != (id<MTLDevice>)p->device) return STATUS_SUCCESS;
+  p->logical_size = (struct WMTSize){info.logical_width, info.logical_height, 1};
+  p->ret = (obj_handle_t)tf_metal_copy_coordinate_buffer(map, 0);
+  return STATUS_SUCCESS;
+}
+#else
 static NTSTATUS
 _MTLDevice_retainRasterizationRateMap(void *args) {
   struct unixcall_mtldevice_retainobject *params = args;
@@ -101,6 +139,8 @@ _MTLDevice_rateMapInversePositions(void *args) {
   }
   return STATUS_SUCCESS;
 }
+
+#endif
 
 // Bounded fixed-centre prototype; reuse the existing map/position transport.
 static NTSTATUS
