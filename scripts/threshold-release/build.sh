@@ -24,6 +24,24 @@ clone_input() {
   git clone --depth 1 --branch "$ref" "$url" "$destination"
   printf '%s %s\n' "$url" "$(git -C "$destination" rev-parse HEAD)" >> "$PREFIX/build-inputs.txt"
 }
+build_threshold_foveation() {
+  local revision=58c1aa3099fc83814c79440c6ee5036c7b0ef206
+  local url=https://github.com/NikNakk/threshold-foveation.git
+  local source=${THRESHOLD_FOVEATION_SOURCE:-$url}
+  local checkout="$work/threshold-foveation-source"
+  local install="$work/threshold-foveation"
+  git init -q "$checkout"
+  git -C "$checkout" fetch --depth 1 "$source" "$revision"
+  git -C "$checkout" checkout --detach FETCH_HEAD
+  printf '%s %s\n' "$url" "$(git -C "$checkout" rev-parse HEAD)" >> "$PREFIX/build-inputs.txt"
+  cmake -S "$checkout" -B "$work/threshold-foveation-build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX="$install"
+  cmake --build "$work/threshold-foveation-build" --parallel 3
+  cmake --install "$work/threshold-foveation-build"
+  cp -P "$install/lib/"libthreshold_foveation*.dylib "$PREFIX/lib/"
+  mkdir -p "$PREFIX/licenses/threshold-foveation"
+  cp "$install/share/licenses/threshold-foveation/"* "$PREFIX/licenses/threshold-foveation/"
+}
 case "$COMPONENT" in
 monado)
   brew install eigen glslang jpeg-turbo libusb molten-vk vulkan-headers vulkan-loader
@@ -125,8 +143,13 @@ dxmt)
     -DCMAKE_CXX_FLAGS=-D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23
   cmake --build "$work/llvm-build" --parallel 3
   cmake --install "$work/llvm-build"
+  foveation_args=()
+  if [[ "$PLATFORM" == macos-x86_64 ]]; then
+    build_threshold_foveation
+    foveation_args=(-Dthreshold_foveation_root="$work/threshold-foveation")
+  fi
   meson setup "$work/build" --cross-file build-win64.txt --buildtype release --prefix "$work/install" \
-    -Dnative_llvm_path="$work/llvm" -Dwine_install_path="$work/wine" -Dwine_builtin_dll=true
+    -Dnative_llvm_path="$work/llvm" -Dwine_install_path="$work/wine" -Dwine_builtin_dll=true "${foveation_args[@]}"
   meson compile -C "$work/build"
   meson install -C "$work/build"
   if [[ "$PLATFORM" == windows-x86_64 ]]; then
