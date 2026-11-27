@@ -502,6 +502,7 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
           " global 0x", str::format(std::hex, create.hGlobalShare), " mutex 0x",
           str::format(std::hex, runtimeData.mutex_handle), " initial data ", pInitialData != nullptr);
     initialize(std::move(allocation));
+    initializer.wait(initializer.flushToWait());
     *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
         ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), create.hResource,
                                    create.hGlobalShare, std::move(keyed_mutex), pDevice))
