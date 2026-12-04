@@ -32,6 +32,9 @@ namespace dxmt {
 
 const GUID kD3D12DeviceDownlevelUUID = {0x74eaee3f, 0x2f4b, 0x476d, {0x82, 0xba, 0x2b, 0x85, 0xcb, 0x49, 0xe3, 0x10}};
 
+static const GUID native_device_id = {
+    0xcdb81780, 0x7dae, 0x4347, {0xa1, 0xa7, 0x89, 0x6c, 0x2b, 0x60, 0x4a, 0xf8}};
+
 HRESULT PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc);
 
 class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
@@ -106,7 +109,7 @@ public:
 
     if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12Device) ||
         riid == __uuidof(ID3D12Device1) || riid == __uuidof(ID3D12Device2) || riid == __uuidof(ID3D12Device3) ||
-        riid == __uuidof(ID3D12Device4) || riid == __uuidof(ID3D12Device5)) {
+        riid == __uuidof(ID3D12Device4) || riid == __uuidof(ID3D12Device5) || riid == native_device_id) {
       *ppvObject = ref(this);
       return S_OK;
     }
@@ -1340,3 +1343,34 @@ CreateD3D12Device(IMTLDXGIAdapter *pAdapter, D3D_FEATURE_LEVEL MinimumFeatueLeve
 };
 
 } // namespace dxmt
+
+extern "C" HRESULT WINAPI
+DXMTD3D12GetMetalDevice(ID3D12Device *device, UINT64 *out) {
+  if (!out)
+    return E_POINTER;
+  *out = 0;
+  if (!device)
+    return E_INVALIDARG;
+
+  dxmt::Com<dxmt::MTLD3D12Device> native;
+  HRESULT hr = device->QueryInterface(dxmt::native_device_id, reinterpret_cast<void **>(&native));
+  if (FAILED(hr))
+    return hr;
+  *out = native->GetMTLDevice().handle;
+  return S_OK;
+}
+
+extern "C" HRESULT WINAPI
+DXMTD3D12ImportMetalTexture(ID3D12Device *device, UINT64 object, const D3D12_RESOURCE_DESC *desc, ID3D12Resource **out) {
+  if (!out)
+    return E_POINTER;
+  *out = nullptr;
+  if (!device || !desc || !object)
+    return E_INVALIDARG;
+
+  dxmt::Com<dxmt::MTLD3D12Device> native;
+  HRESULT hr = device->QueryInterface(dxmt::native_device_id, reinterpret_cast<void **>(&native));
+  if (FAILED(hr))
+    return hr;
+  return dxmt::ImportNativeD3D12Texture(native.ptr(), object, desc, out);
+}

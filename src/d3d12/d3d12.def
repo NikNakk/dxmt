@@ -7,3 +7,5 @@ EXPORTS
     D3D12SerializeRootSignature
     D3D12SerializeVersionedRootSignature
     D3D12GetInterface
+    DXMTD3D12GetMetalDevice
+    DXMTD3D12ImportMetalTexture

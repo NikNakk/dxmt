@@ -229,6 +229,46 @@ public:
     return S_OK;
   };
 
+  HRESULT
+  InitializeImported(UINT64 object, const D3D12_RESOURCE_DESC &desc) {
+    constexpr auto allowed_flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN ||
+        !desc.Width || desc.Width > UINT32_MAX || !desc.Height || !desc.DepthOrArraySize || desc.MipLevels != 1 ||
+        desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality || (desc.Flags & ~allowed_flags) ||
+        !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
+      return E_INVALIDARG;
+
+    WMTTextureInfo info = {};
+    HRESULT hr = PopulateWMTTextureInfo(device_->GetMTLDevice(), info, desc);
+    if (FAILED(hr))
+      return hr;
+
+    // Match the existing typed image. Its allocation records any additional
+    // view usage the producer supplied for mutable-format swapchains.
+    info.usage = WMTTextureUsage(info.usage & ~WMTTextureUsagePixelFormatView);
+    Rc<Texture> imported = new Texture(info, device_->GetMTLDevice());
+    auto allocation = imported->importNativeObject(object);
+    // A one-layer swapchain may still have a native array texture.
+    if (!allocation && desc.DepthOrArraySize == 1) {
+      info.type = WMTTextureType2DArray;
+      imported = new Texture(info, device_->GetMTLDevice());
+      allocation = imported->importNativeObject(object);
+    }
+    if (!allocation)
+      return E_INVALIDARG;
+
+    desc_ = desc;
+    if (!desc_.Alignment)
+      desc_.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    heap_props_ = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+    heap_flags_ = D3D12_HEAP_FLAG_NONE;
+    imported->external_storage = true;
+    device_->RegisterResidency(allocation->texture());
+    imported->rename(std::move(allocation));
+    texture = std::move(imported);
+    return S_OK;
+  }
+
   ~MTLD3D12Texture() {
     if (texture && texture->current() && !texture->current()->flags().test(TextureAllocationFlag::AllocatedOnHeap))
       device_->UnregisterResidency(texture->current()->texture());
@@ -843,6 +883,15 @@ public:
     IMPLEMENT_ME
   };
 };
+
+HRESULT
+ImportNativeD3D12Texture(MTLD3D12Device *device, UINT64 object, const D3D12_RESOURCE_DESC *desc, ID3D12Resource **out) {
+  auto texture = Com(new MTLD3D12Texture(device));
+  HRESULT hr = texture->InitializeImported(object, *desc);
+  if (FAILED(hr))
+    return hr;
+  return texture->QueryInterface(__uuidof(ID3D12Resource), reinterpret_cast<void **>(out));
+}
 
 HRESULT
 CreateCommittedTexture(
