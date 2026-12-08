@@ -51,6 +51,7 @@ struct TextureResourceHandle {
   llvm::Value *Metadata;
   Swizzle Swizzle;
   bool GlobalCoherent;
+  int RateMapMode = -1; // -1 dynamic, 0 ordinary, 1 translated SRV
 };
 
 struct BufferResourceHandle {
@@ -113,6 +114,7 @@ public:
     return ir.getInt32(SrcOpIndex);
   }
   llvm::Value *LoadOperandIndex(const IndexByIndexableTempComponent &SrcOpIndex);
+  llvm::Value *LoadOperandIndex(const IndexByControlPointId &SrcOpIndex);
   llvm::Value *LoadOperandIndex(const IndexByTempComponent &SrcOpIndex);
 
   llvm::Value *
@@ -459,8 +461,22 @@ public:
 
   llvm::Value *
   DecodeTextureArrayLength(llvm::Value *Metadata) {
-    return ir.CreateTrunc(ir.CreateLShr(Metadata, 32uLL), air.getIntTy());
+    // The top three bits are rate-map read flags: physical layout, the pass's own map,
+    // and the pass's second read layout.
+    return ir.CreateAnd(ir.CreateTrunc(ir.CreateLShr(Metadata, 32uLL), air.getIntTy()), 0x1fffffffu);
   }
+
+  /* Reads of render targets left in rasterization-rate-map layout */
+  llvm::Value *RateMapMapped(llvm::Value *Metadata);
+  llvm::Value *RateMapTable(llvm::Value *Metadata);
+  llvm::Value *RateMapPhysical(llvm::Value *Logical, bool Normalized, llvm::Value *Table);
+  llvm::Value *RateMapBranch(llvm::Value *Original, llvm::Value *Metadata, bool Normalized, bool OwnPixel = false, int Mode = -1);
+  llvm::Value *RateMapTexelTable(llvm::Value *Address, llvm::Value *Table);
+  // A temp register known to hold int(SV_Position.xy) within the current block.
+  uint32_t pixel_coord_temp = ~0u;
+  void ResetBlockState() { pixel_coord_temp = ~0u; }
+  llvm::Value *RateMapTexel(llvm::Value *Address, llvm::Value *Metadata, bool OwnPixel = false, int Mode = -1);
+  llvm::Value *RateMapCoord(llvm::Value *Coord, llvm::Value *Metadata, int Mode = -1);
 
   llvm::Value *
   DecodeRawBufferByteLength(llvm::Value *Metadata) {

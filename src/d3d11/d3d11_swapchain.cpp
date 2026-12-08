@@ -8,6 +8,8 @@
 #include "d3d11_context.hpp"
 #include "dxmt_context.hpp"
 #include "dxmt_hud_state.hpp"
+#include "util_env.hpp"
+#include "d3d11_remote_layer.hpp"
 #include "dxmt_statistics.hpp"
 #include "dxmt_presenter.hpp"
 #include "log/log.hpp"
@@ -139,6 +141,11 @@ public:
       abort();
     }
 
+    // Another process's window: that process shows this swapchain's layer.
+    remote_context_id_ = WMT::RemoteLayerContextId(native_view_);
+    if (remote_context_id_)
+      PublishRemoteLayer(hWnd, remote_context_id_);
+
     if constexpr (EnableMetalFX) {
       scale_factor = std::max(Config::getInstance().getOption<float>("d3d11.metalSpatialUpscaleFactor", 2), 1.0f);
     }
@@ -206,6 +213,8 @@ public:
   };
 
   ~MTLD3D11SwapChain() {
+    if (remote_context_id_)
+      WithdrawRemoteLayer(hWnd);
     device_context_->WaitUntilGPUIdle();
     WMT::ReleaseMetalView(native_view_);
     native_view_ = {};
@@ -502,6 +511,7 @@ public:
     }
 
     ApplyLayerProps();
+    FitRemoteLayer();
 
     backbuffer_desc_.Format = desc_.Format;
 
@@ -567,6 +577,7 @@ public:
     fullscreen_desc_.Scaling = newDisplayMode.Scaling;
 
     if (fullscreen_desc_.Windowed) {
+      lock = {};
       wsi::resizeWindow(hWnd, &window_state_, newDisplayMode.Width,
                         newDisplayMode.Height);
     } else {
@@ -725,8 +736,11 @@ public:
 
   SyncFrameState SyncFrame(uint64_t current_frame_id) {
     if (frame_latency_fence_) {
-      if (current_frame_id > frame_latency)
+      if (current_frame_id > frame_latency) {
+        OwnershipWaitDiagnostics::Scope timing(device_->mutex.ownership_diagnostics.get(),
+                                                OwnershipWaitDiagnostics::SwapchainLatency);
         frame_latency_fence_->wait(current_frame_id - frame_latency);
+      }
       return SyncFrameState(current_frame_id, frame_latency_fence_.get());
     }
     return SyncFrameState();
@@ -737,8 +751,11 @@ public:
   STDMETHODCALLTYPE
   Present1(UINT SyncInterval, UINT PresentFlags,
            const DXGI_PRESENT_PARAMETERS *pPresentParameters) final {
+    OwnershipWaitDiagnostics::Scope timing(device_->mutex.ownership_diagnostics.get(),
+                                            OwnershipWaitDiagnostics::Present);
     if (SyncInterval > 4)
       return DXGI_ERROR_INVALID_CALL;
+    device_context_->DebugDumpExternalTarget();
 
     HRESULT hr = S_OK;
     bool window_minimized = wsi::isMinimized(hWnd);
@@ -755,6 +772,10 @@ public:
 
     if (should_exit_fs)
       SetFullscreenState(FALSE, nullptr);
+
+    // Another process's window may be sized after its swapchain is made.
+    if (remote_context_id_ && ++remote_fit_presents_ % 30 == 0)
+      FitRemoteLayer();
 
     std::unique_lock<d3d11_device_mutex> lock(device_->mutex);
 
@@ -1064,6 +1085,29 @@ private:
   Com<IMTLDXGIDevice> dxgi_device_;
   WMT::Object native_view_;
   WMT::MetalLayer layer_weak_;
+  uint32_t remote_context_id_ = 0;
+  uint32_t remote_fit_presents_ = 0;
+  uint32_t remote_width_ = 0, remote_height_ = 0;
+
+  // Fill another process's window with this swapchain's layer, as a swapchain
+  // does on Windows: its client area, or the buffers' size while that is empty.
+  void
+  FitRemoteLayer() {
+    if (!remote_context_id_)
+      return;
+    RECT client = {};
+    GetClientRect(hWnd, &client);
+    uint32_t width = client.right - client.left, height = client.bottom - client.top;
+    if (!width || !height) {
+      width = desc_.Width;
+      height = desc_.Height;
+    }
+    if (width == remote_width_ && height == remote_height_)
+      return;
+    remote_width_ = width;
+    remote_height_ = height;
+    WMT::SetRemoteLayerFrame(layer_weak_, width, height);
+  }
   ULONG presentation_count_;
   DXGI_SWAP_CHAIN_DESC1 desc_;
   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc_;
@@ -1092,6 +1136,25 @@ private:
   float scale_factor = 1.0;
 };
 
+// A hidden 1x1 popup owned by the calling thread, made again if that thread has gone.
+static HWND
+DesktopStandInWindow() {
+  static dxmt::mutex mutex;
+  static HWND window = nullptr;
+  std::lock_guard<dxmt::mutex> lock(mutex);
+  if (window && IsWindow(window)) return window;
+  HINSTANCE instance = GetModuleHandleW(nullptr);
+  WNDCLASSEXW wc = {};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = DefWindowProcW;
+  wc.hInstance = instance;
+  wc.lpszClassName = L"DXMTDesktopStandIn";
+  RegisterClassExW(&wc); // fails harmlessly once registered
+  window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"", WS_POPUP,
+                           0, 0, 1, 1, nullptr, nullptr, instance, nullptr);
+  return window;
+}
+
 HRESULT
 CreateSwapChain(
     IDXGIFactory1 *pFactory, MTLD3D11Device *pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
@@ -1103,10 +1166,37 @@ CreateSwapChain(
     return DXGI_ERROR_INVALID_CALL;
   InitReturnPtr(ppSwapChain);
 
+  // Hooking tools (UEVR, REFramework, ReShade-style overlays) find IDXGISwapChain's
+  // vtable from a throwaway swapchain on the desktop window, which Windows allows. The
+  // desktop belongs to explorer here, so give them one on a hidden window of their own:
+  // the same class and vtable as the game's swapchain, never presented.
+  if (hWnd && hWnd == GetDesktopWindow()) {
+    HWND stand_in = DesktopStandInWindow();
+    if (!stand_in) {
+      ERR("CreateSwapChain: no stand-in window for the desktop window (error ", GetLastError(), ")");
+      return E_FAIL;
+    }
+    WARN("CreateSwapChain: desktop window ", hWnd, " requested by ", env::getExeBaseName(),
+         "; using hidden stand-in window ", stand_in);
+    hWnd = stand_in;
+  }
+
   DWORD window_process_id;
   GetWindowThreadProcessId(hWnd, &window_process_id);
-  if (GetProcessId(GetCurrentProcess()) != window_process_id) {
-    ERR("CreateSwapChain: cross-process swapchain not supported yet");
+  bool cross_process = GetProcessId(GetCurrentProcess()) != window_process_id;
+  if (cross_process && CrossProcessSwapchainEnabled()) {
+    WARN("CreateSwapChain: window ", hWnd, " belongs to pid ", window_process_id,
+         "; DXMT_CROSS_PROCESS_SWAPCHAIN=", env::getEnvVar("DXMT_CROSS_PROCESS_SWAPCHAIN"));
+  } else if (cross_process) {
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    char klass[64] = "", title[64] = "";
+    GetClassNameA(hWnd, klass, sizeof(klass));
+    GetWindowTextA(hWnd, title, sizeof(title));
+    ERR("CreateSwapChain: cross-process swapchain not supported yet (", env::getExeBaseName(), " pid ",
+        GetCurrentProcessId(), ", window ", hWnd, " class '", klass, "' title '", title, "' of pid ",
+        window_process_id, ", ", pDesc->Width, "x", pDesc->Height, ", at ", now.wHour, ":", now.wMinute, ":",
+        now.wSecond, ".", now.wMilliseconds, ")");
     return E_FAIL;
   }
 
@@ -1119,6 +1209,9 @@ CreateSwapChain(
        pDesc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD) &&
       pDesc->BufferCount != 1) {
     WARN("CreateSwapChain: unsupported swap effect ", pDesc->SwapEffect, " with backbuffer size ", pDesc->BufferCount);
+  }
+  if (ConvertSwapChainFormat(pDesc->Format) == WMTPixelFormatInvalid) {
+    return E_INVALIDARG;
   }
   if (env::getEnvVar("DXMT_METALFX_SPATIAL_SWAPCHAIN") == "1") {
     if (pDevice->GetMTLDevice().supportsFXSpatialScaler()) {

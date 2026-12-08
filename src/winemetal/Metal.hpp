@@ -665,6 +665,11 @@ public:
   }
 
   uint64_t
+  gpuStartTime() {
+    return MTLCommandBuffer_property(handle, WMTCommandBufferPropertyGPUStartTime);
+  }
+
+  uint64_t
   gpuEndTime() {
     return MTLCommandBuffer_property(handle, WMTCommandBufferPropertyGPUEndTime);
   }
@@ -988,6 +993,11 @@ public:
     return Reference<Texture>(MTLDevice_newSharedTexture(handle, &info));
   }
 
+  Reference<Buffer>
+  newSharedBuffer(WMTBufferInfo &info, mach_port_t &mach_port) {
+    return Reference<Buffer>(MTLDevice_newSharedBuffer(handle, &info, &mach_port));
+  }
+
   Reference<CounterSampleBuffer>
   newCounterSampleBuffer(uint32_t sample_count, bool shared = true) {
     return Reference<CounterSampleBuffer>(MTLCounterSampleBuffer_newTimestampBuffer(handle, sample_count, shared));
@@ -1111,6 +1121,21 @@ CreateMetalViewFromHWND(intptr_t hwnd, Device device, MetalLayer &layer) {
 inline void
 ReleaseMetalView(Object view) {
   return ::ReleaseMetalView(view.handle);
+}
+
+inline uint32_t
+RemoteLayerContextId(Object view) {
+  return ::WMTRemoteLayerContextId(view.handle);
+}
+
+inline void
+SetRemoteLayerFrame(MetalLayer layer, uint32_t width, uint32_t height) {
+  ::WMTSetRemoteLayerFrame(layer.handle, width, height);
+}
+
+inline Object
+HostRemoteLayer(intptr_t hwnd, uint32_t context_id) {
+  return {::WMTHostRemoteLayer(hwnd, context_id)};
 }
 
 inline void

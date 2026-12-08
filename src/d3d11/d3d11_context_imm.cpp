@@ -1,4 +1,8 @@
+#include "dxmt_native_interop.h"
+#include <chrono>
+#include <unordered_map>
 #include "config/config.hpp"
+#include "d3d11_context_state.hpp"
 #include "d3d11_fence.hpp"
 #include "d3d11_private.h"
 #include "d3d11_query.hpp"
@@ -6,6 +10,8 @@
 #include "d3d11_context_impl.cpp"
 #include "dxmt_context.hpp"
 #include "dxmt_staging.hpp"
+#include "d3d11_replay_probe.hpp"
+#include <unordered_set>
 
 namespace dxmt {
 struct ContextInternalState {
@@ -70,15 +76,25 @@ ImmediateContextBase::GetDynamicBufferAllocation(Rc<DynamicBuffer> &dynamic) {
   return {dynamic->immediateName().ptr(), dynamic->immediateSuballocation()};
 }
 
-class MTLD3D11ImmediateContext : public ImmediateContextBase {
+class MTLD3D11ImmediateContext : public ImmediateContextBase, public IDXMTNativeContext1, public IDXMTNativeContext2, public IDXMTReplayProbe, public IDXMTReplayPassProbe {
+  const bool replay_enabled_=env::getEnvVar("DXMT_REPLAY_CAPTURE")=="1";
+  bool replay_map_active_=false;
+  Com<ReplayProbePacket> replay_packet_;
+  std::unordered_set<ID3D11Asynchronous*> replay_queries_;
 public:
   MTLD3D11ImmediateContext(MTLD3D11Device *pDevice, CommandQueue &cmd_queue) :
       ImmediateContextBase(pDevice, ctx_state, pDevice->mutex),
       cmd_queue(cmd_queue),
       ctx_state({cmd_queue}),
-      d3dmt_(this, mutex) {
+      d3dmt_(static_cast<ID3D11DeviceContext *>(this), mutex) {
+        cmd_queue.ownership_diagnostics = mutex.ownership_diagnostics;
         ignore_map_flag_no_wait_ = Config::getInstance().getOption<bool>("d3d11.ignoreMapFlagNoWait", false);
       }
+
+  ~MTLD3D11ImmediateContext() override {
+    RejectReplayDraw();
+    mutex.ownership_diagnostics->active.fetch_sub(ownership_windows_.size(), std::memory_order_relaxed);
+  }
 
   HRESULT
   STDMETHODCALLTYPE
@@ -88,9 +104,34 @@ public:
 
     *ppvObject = nullptr;
 
+    if (riid == DXMT_IID_REPLAY_PASS_PROBE) {
+      *ppvObject = static_cast<IDXMTReplayPassProbe *>(this);
+      AddRef();return S_OK;
+    }
+    if (riid == DXMT_IID_REPLAY_PROBE) {
+      *ppvObject = static_cast<IDXMTReplayProbe *>(this);
+      AddRef();
+      return S_OK;
+    }
+    if (riid == DXMT_IID_NATIVE_CONTEXT2) {
+      *ppvObject = static_cast<IDXMTNativeContext2 *>(this);
+      AddRef();
+      return S_OK;
+    }
+    if (riid == DXMT_IID_NATIVE_CONTEXT1) {
+      *ppvObject = static_cast<IDXMTNativeContext1 *>(this);
+      AddRef();
+      return S_OK;
+    }
+
     if (riid == __uuidof(ID3D11Multithread)) {
       *ppvObject = ref(&d3dmt_);
       return S_OK;
+    }
+
+    if (riid == __uuidof(ID3D11VideoContext)) {
+      WARN("QueryInterface: ID3D11VideoContext requested, not implemented");
+      return E_NOINTERFACE;
     }
 
     return ImmediateContextBase::QueryInterface(riid, ppvObject);
@@ -113,6 +154,124 @@ public:
       this->m_parent->Release();
 
     return refCount;
+  }
+
+  HRESULT STDMETHODCALLTYPE CaptureNextDraw(UINT64 budget, IDXMTReplayPacket **out) override {
+    if(!out)return E_POINTER;
+    *out=nullptr;
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
+    if(!replay_enabled_)return DXGI_ERROR_UNSUPPORTED;
+    if(replay_capture_pending_)return DXGI_ERROR_INVALID_CALL;
+    if(!budget || budget>64*1024*1024)return E_INVALIDARG;
+    replay_packet_=new ReplayProbePacket(budget);
+    // Com adds a reference; balance the constructor's initial reference.
+    replay_packet_->Release();
+    *out=ref(static_cast<IDXMTReplayPacket*>(replay_packet_.ptr()));
+    replay_capture_pending_=true;return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE BeginPassCapture(UINT64 budget,UINT max_draws,IDXMTReplayPacket **out) override {
+    if(!out)return E_POINTER;
+    *out=nullptr;
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
+    if(!replay_enabled_)return DXGI_ERROR_UNSUPPORTED;
+    if(replay_capture_pending_)return DXGI_ERROR_INVALID_CALL;
+    if(!budget || budget>64*1024*1024 || !max_draws || max_draws>16)return E_INVALIDARG;
+    replay_packet_=new ReplayProbePacket(budget,max_draws,true);replay_packet_->Release();
+    *out=ref(static_cast<IDXMTReplayPacket*>(replay_packet_.ptr()));replay_capture_pending_=true;return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE EndPassCapture() override {
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
+    if(!replay_capture_pending_ || !replay_packet_->isPass())return DXGI_ERROR_INVALID_CALL;
+    auto result=replay_packet_->finish();replay_capture_pending_=false;replay_packet_=nullptr;return result;
+  }
+
+  void ReplayCaptureMutation(ID3D11Resource *resource=nullptr,bool input_update=false) override {
+    if(!replay_packet_ || !replay_packet_->isPass())return;
+    if(!input_update || replay_packet_->output(resource))RejectReplayDraw();
+    else replay_packet_->invalidate(resource);
+  }
+
+  void RejectReplayDraw() override {
+    replay_capture_pending_=false;
+    if(replay_packet_)replay_packet_->fail();
+    replay_packet_=nullptr;
+  }
+
+  void CaptureReplayDraw(UINT count, UINT start, bool indexed, INT base) override {
+    replay_capture_pending_=false;
+    auto vs=GetManagedShader<PipelineStage::Vertex>();auto ps=GetManagedShader<PipelineStage::Pixel>();
+    // Each supported draw snapshots VS/PS state; no unrecorded GPU side effects.
+    if(!vs || vs->reflection().UAVSlotMask || (ps && ps->reflection().UAVSlotMask) ||
+       (indexed && !replay_packet_->isPass()) ||
+       GetManagedShader<PipelineStage::Geometry>() || GetManagedShader<PipelineStage::Hull>() ||
+       GetManagedShader<PipelineStage::Domain>() || state_.OutputMerger.NumRTVs!=1 ||
+       state_.OutputMerger.UAVs.any_bound() || state_.StreamOutput.Targets.any_bound() ||
+       state_.predicate || !replay_queries_.empty() || replay_map_active_ ||
+       env::getEnvVar("DXMT_BASE_FOVEATION")=="1") replay_packet_->fail();
+    else replay_packet_->capture(m_parent,static_cast<ID3D11DeviceContext1*>(this),count,start,indexed,base);
+    if(replay_packet_->pending())replay_capture_pending_=true;
+    else replay_packet_=nullptr;
+  }
+
+  HRESULT STDMETHODCALLTYPE SetRasterizationRateMap(UINT64 map) override {
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
+    if(replay_capture_pending_)ReplayCaptureMutation();
+    if(map) replay_map_active_=true;
+    WMT::Reference<WMT::Object> retained;
+    if (map) {
+      auto handle = MTLDevice_retainRasterizationRateMap(m_parent->GetMTLDevice().handle, map);
+      if (!handle) return E_INVALIDARG;
+      retained = WMT::Reference<WMT::Object>(handle);
+    }
+    WMT::Reference<WMT::Buffer> positions;
+    WMTSize logical={};
+    if(map && env::getEnvVar("DXMT_RATE_MAP_POSITION")=="1") {
+      auto buffer=MTLDevice_rateMapInversePositions(m_parent->GetMTLDevice().handle,map,&logical);
+      if(!buffer) return E_INVALIDARG;
+      positions=WMT::Reference<WMT::Buffer>(buffer);
+    }
+    InvalidateCurrentPass(true);
+    EmitST([map = std::move(retained),positions=std::move(positions),logical,caller=(unsigned long)GetCurrentThreadId()](ArgumentEncodingContext &enc) mutable {
+      if (layoutAuditFrame(enc.currentFrameId()))
+        layoutAudit("map frame=%llu map=%p positions=%p logical=%ux%u thread=%lu", (unsigned long long)enc.currentFrameId(),
+                    (void *)map.handle, (void *)positions.handle, unsigned(logical.width), unsigned(logical.height),
+                    caller);
+      enc.rasterization_rate_map = std::move(map);
+      enc.rate_map_positions=std::move(positions);enc.rate_map_logical_size=logical;
+    });
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE SetRenderTargetRasterizationRateMap(ID3D11Texture2D *target, UINT64 map) override {
+    if(map) replay_map_active_=true;
+    if (!target) return E_INVALIDARG;
+    if(map && env::getEnvVar("DXMT_RATE_MAP_POSITION")=="1") return E_NOTIMPL;
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
+    if(replay_capture_pending_)ReplayCaptureMutation();
+    ID3D11Device *owner = nullptr;
+    target->GetDevice(&owner);
+    bool own = owner == static_cast<ID3D11Device *>(m_parent);
+    if (owner) owner->Release();
+    if (!own) return E_INVALIDARG;
+    D3D11_TEXTURE2D_DESC desc;
+    target->GetDesc(&desc);
+    if (desc.Usage != D3D11_USAGE_DEFAULT || desc.ArraySize != 1 || desc.MipLevels != 1 ||
+        desc.SampleDesc.Count != 1 || !(desc.BindFlags & D3D11_BIND_RENDER_TARGET)) return E_INVALIDARG;
+    auto texture = GetTexture(target);
+    if (!texture) return E_INVALIDARG;
+    WMT::Reference<WMT::Object> retained;
+    if (map) {
+      auto handle = MTLDevice_retainRasterizationRateMapForSize(m_parent->GetMTLDevice().handle, map, desc.Width, desc.Height);
+      if (!handle) return E_INVALIDARG;
+      retained = WMT::Reference<WMT::Object>(handle);
+    }
+    InvalidateCurrentPass(true);
+    EmitST([texture = std::move(texture), map = std::move(retained)](ArgumentEncodingContext &enc) mutable {
+      texture->rasterization_rate_map = std::move(map);
+    });
+    return S_OK;
   }
 
   void *
@@ -138,14 +297,17 @@ public:
   Map(ID3D11Resource *pResource, UINT Subresource, D3D11_MAP MapType, UINT MapFlags,
       D3D11_MAPPED_SUBRESOURCE *pMappedResource) override {
     std::lock_guard<d3d11_device_mutex> lock(mutex);
+    if(replay_capture_pending_ && MapType!=D3D11_MAP_READ)ReplayCaptureMutation(pResource,true);
 
-    if (unlikely(!pResource || !pMappedResource))
+    if (unlikely(!pResource))
       return E_INVALIDARG;
     UINT buffer_length = 0, &row_pitch = buffer_length;
     UINT bind_flag = 0, &depth_pitch = bind_flag;
     auto current_seq_id = cmd_queue.CurrentSeqId();
     auto coherent_seq_id = cmd_queue.CoherentSeqId();
     if (auto dynamic = GetDynamicBuffer(pResource, &buffer_length, &bind_flag)) {
+      if (!pMappedResource)
+        return E_INVALIDARG;
       switch (MapType) {
       case D3D11_MAP_READ:
       case D3D11_MAP_WRITE:
@@ -181,6 +343,8 @@ public:
       return S_OK;
     }
     if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
+      if (!pMappedResource)
+        return E_INVALIDARG;
       switch (MapType) {
       case D3D11_MAP_READ:
       case D3D11_MAP_WRITE:
@@ -201,6 +365,8 @@ public:
       return S_OK;
     }
     if (auto dynamic = GetDynamicLinearTexture(pResource, &row_pitch, &depth_pitch)) {
+      if (!pMappedResource)
+        return E_INVALIDARG;
       switch (MapType) {
       case D3D11_MAP_READ:
       case D3D11_MAP_WRITE:
@@ -232,8 +398,11 @@ public:
       return S_OK;
     }
     if (auto staging = GetStagingResource(pResource, Subresource)) {
+      if (!pMappedResource)
+        return E_INVALIDARG;
+
       if (MapType > 3 || MapType == 0)
-          return E_INVALIDARG;
+        return E_INVALIDARG;
 
       if (ignore_map_flag_no_wait_)
         MapFlags &= ~D3D11_MAP_FLAG_DO_NOT_WAIT;
@@ -315,6 +484,10 @@ public:
     // However `Predicate` and `Counter` are not supported at all
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
+    if(replay_enabled_ && desc.Query!=D3D11_QUERY_TIMESTAMP_DISJOINT) {
+      if(replay_capture_pending_)ReplayCaptureMutation();
+      replay_queries_.insert(pAsync);
+    }
     switch (desc.Query) {
     case D3D11_QUERY_TIMESTAMP_DISJOINT:
     case D3D11_QUERY_TIMESTAMP:
@@ -347,6 +520,7 @@ public:
 
     std::lock_guard<d3d11_device_mutex> lock(mutex);
 
+    if(replay_enabled_)replay_queries_.erase(pAsync);
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
     switch (desc.Query) {
@@ -486,6 +660,7 @@ public:
   STDMETHODCALLTYPE
   Flush1(D3D11_CONTEXT_TYPE Type, HANDLE hEvent) override {
     std::lock_guard<d3d11_device_mutex> lock(mutex);
+    OwnershipWaitDiagnostics::Scope timing(mutex.ownership_diagnostics.get(), OwnershipWaitDiagnostics::Flush);
 
     if (ctx_state.has_dirty_op_since_last_event || promote_flush) {
       InvalidateCurrentPass(true);
@@ -507,6 +682,7 @@ public:
   STDMETHODCALLTYPE
   ExecuteCommandList(ID3D11CommandList *pCommandList, BOOL RestoreContextState) override {
     std::lock_guard<d3d11_device_mutex> lock(mutex);
+    if(replay_capture_pending_)ReplayCaptureMutation();
 
     ResetEncodingContextState();
 
@@ -514,6 +690,7 @@ public:
     auto seq_id = ctx_state.cmd_queue.CurrentSeqId();
 
     promote_flush = cmdlist->promote_flush;
+    work_since_commit_ += cmdlist->work;
 
     auto query_list = AllocateCommandData<Rc<VisibilityResultQuery>>(cmdlist->visibility_query_count);
     for (const auto &[query, index] : cmdlist->issued_visibility_query) {
@@ -525,9 +702,13 @@ public:
       End(query.ptr());
     }
 
-    for (const auto &query : cmdlist->issued_timestamp_query) {
-      End(query.ptr());
+    // Each execution samples into new query objects; the replayed list samples them in place.
+    auto timestamp_list = AllocateCommandData<Rc<TimestampQuery>>(cmdlist->issued_timestamp_query.size());
+    for (size_t i = 0; i < cmdlist->issued_timestamp_query.size(); i++) {
+      timestamp_list[i] = cmdlist->issued_timestamp_query[i]->End();
     }
+    if (!cmdlist->issued_timestamp_query.empty())
+      promote_flush = true;
 
     for (const auto &staging : cmdlist->read_staging_resources) {
       staging->useCopySource(seq_id);
@@ -549,12 +730,22 @@ public:
       used_dynamic.texture->updateImmediateName(seq_id, Rc(used_dynamic.allocation), true);
     }
 
-    EmitOP([cmdlist = std::move(cmdlist), query_list = std::move(query_list)](ArgumentEncodingContext &enc) {
+    EmitOP([cmdlist = std::move(cmdlist), query_list = std::move(query_list),
+            timestamp_list = std::move(timestamp_list)](ArgumentEncodingContext &enc) {
       // Finished command list should clean up the encoding context
       enc.pushDeferredVisibilityQueries(query_list.data());
+      enc.pushDeferredTimestampQueries(timestamp_list.data());
       cmdlist->Execute(enc);
+      enc.popDeferredTimestampQueries();
       enc.popDeferredVisibilityQueries();
     });
+
+    // A large list (most of a frame, for engines that record on worker threads) is committed
+    // at once, so its encoding and GPU work start before the rest of the frame is recorded.
+    if (auto_commit_threshold_ && work_since_commit_ >= auto_commit_threshold_) {
+      InvalidateCurrentPass(true);
+      Commit();
+    }
 
     if (RestoreContextState)
       RestoreEncodingContextState();
@@ -576,8 +767,46 @@ public:
     return D3D11_DEVICE_CONTEXT_IMMEDIATE;
   }
 
+  // Diagnostic: DXMT_DEBUG_DUMP_PATH=Z:\\file.ppm writes the last rendered imported
+  // (swapchain) image on Present number DXMT_DEBUG_DUMP_FRAME. Blocks that one frame.
+  virtual void
+  DebugDumpExternalTarget() override {
+    static const auto path=env::getEnvVar("DXMT_DEBUG_DUMP_PATH");
+    if(path.empty()) return;
+    static const unsigned long frame=[]{auto v=env::getEnvVar("DXMT_DEBUG_DUMP_FRAME");return v.empty()?1200ul:std::strtoul(v.c_str(),nullptr,10);}();
+    static unsigned long presents=0;
+    if(++presents!=frame || !debug_dump_target_) return;
+    Com<ID3D11Texture2D> source;
+    if(FAILED(debug_dump_target_->QueryInterface(__uuidof(ID3D11Texture2D),reinterpret_cast<void **>(&source)))) return;
+    D3D11_TEXTURE2D_DESC desc={};source->GetDesc(&desc);
+    const bool bgra=desc.Format==DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    if(!bgra && desc.Format!=DXGI_FORMAT_R8G8B8A8_UNORM && desc.Format!=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) return;
+    static const unsigned dump_slice=unsigned(std::strtoul(env::getEnvVar("DXMT_DEBUG_DUMP_SLICE").c_str(),nullptr,10));
+    const unsigned dump_subresource=dump_slice<desc.ArraySize ? dump_slice*desc.MipLevels : 0;
+    desc.Usage=D3D11_USAGE_STAGING;desc.BindFlags=0;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;desc.MiscFlags=0;desc.MipLevels=desc.ArraySize=1;
+    Com<ID3D11Texture2D> staging;
+    if(FAILED(m_parent->CreateTexture2D(&desc,nullptr,&staging))) return;
+    CopySubresourceRegion(staging.ptr(),0,0,0,0,source.ptr(),dump_subresource,nullptr);
+    D3D11_MAPPED_SUBRESOURCE mapped={};
+    if(FAILED(Map(staging.ptr(),0,D3D11_MAP_READ,0,&mapped))) return;
+    if(auto file=std::fopen(path.c_str(),"wb")) {
+      std::fprintf(file,"P6\n%u %u\n255\n",desc.Width,desc.Height);
+      for(unsigned y=0;y<desc.Height;++y) {
+        auto row=static_cast<const unsigned char *>(mapped.pData)+size_t(y)*mapped.RowPitch;
+        for(unsigned x=0;x<desc.Width;++x) {
+          unsigned char rgb[3]={row[4*x+(bgra?2:0)],row[4*x+1],row[4*x+(bgra?0:2)]};
+          std::fwrite(rgb,1,3,file);
+        }
+      }
+      std::fclose(file);
+      Logger::info(str::format("DEBUG_DUMP wrote ",desc.Width,"x",desc.Height," present=",presents));
+    }
+    Unmap(staging.ptr(),0);
+  }
+
   virtual void
   WaitUntilGPUIdle() override {
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
     uint64_t seq = cmd_queue.CurrentSeqId();
     if(!InvalidateCurrentPass())
       Commit();
@@ -587,12 +816,14 @@ public:
   void
   Commit() override {
     promote_flush = false;
+    work_since_commit_ = 0;
     D3D11_ASSERT(cmdbuf_state == CommandBufferState::Idle);
     ctx_state.cmd_queue.CommitCurrentChunk();
     ctx_state.has_dirty_op_since_last_event = false;
   };
 
   HRESULT STDMETHODCALLTYPE Signal(ID3D11Fence *pFence, UINT64 Value) override {
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
     auto fence = static_cast<MTLD3D11Fence *>(pFence);
 
     InvalidateCurrentPass();
@@ -605,6 +836,7 @@ public:
   }
 
   HRESULT STDMETHODCALLTYPE Wait(ID3D11Fence *pFence, UINT64 Value) override {
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
     auto fence = static_cast<MTLD3D11Fence *>(pFence);
 
     Flush();
@@ -621,13 +853,41 @@ public:
     return 0;
   }
 
+  void
+  STDMETHODCALLTYPE
+  SwapDeviceContextState(ID3DDeviceContextState *pState, ID3DDeviceContextState **ppPreviousState) override {
+    InitReturnPtr(ppPreviousState);
+
+    if (!pState)
+      return;
+
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
+
+    ResetEncodingContextState();
+
+    if (!state_object_)
+      state_object_ = new MTLD3D11DeviceContextState(device);
+    
+    state_object_->state = std::move(state_);
+
+    if (ppPreviousState)
+      *ppPreviousState = state_object_.ref();
+
+    state_object_ = static_cast<MTLD3D11DeviceContextState *>(pState);
+    state_ = std::move(state_object_->state);
+    
+    RestoreEncodingContextState();
+  }
+
   HRESULT
   AcquireSync(ID3D11Resource *pResource, UINT64 Key, DWORD dwMilliseconds) override {
     std::lock_guard<d3d11_device_mutex> lock(mutex);
     auto resource = GetResourceCommon(pResource);
-    if (!resource->keyedMutex())
+    if (!resource->keyedMutex()) {
+      DEBUG("share: AcquireSync on a resource without a keyed mutex: ", pResource);
       return DXGI_ERROR_INVALID_CALL;
-    return resource->keyedMutex()->acquire(
+    }
+    HRESULT hr = resource->keyedMutex()->acquire(
         [&](uint64_t fence) {
           InvalidateCurrentPass(true);
           EmitOP([event = resource->keyedMutex()->sharedEvent(), fence](ArgumentEncodingContext &enc) mutable {
@@ -637,32 +897,123 @@ public:
         },
         Key, dwMilliseconds
     );
+    if (hr == S_OK) {
+      auto handle = resource->keyedMutex()->globalHandle();
+      auto &diagnostics = *mutex.ownership_diagnostics;
+      auto [entry, inserted] = ownership_windows_.try_emplace(handle,
+          OwnershipWindow{diagnostics.snapshot(), std::chrono::steady_clock::now(), GetTickCount64()});
+      if (inserted) diagnostics.active.fetch_add(1, std::memory_order_relaxed);
+    }
+    LogKeyedMutexCall("AcquireSync", resource->keyedMutex()->globalHandle(), Key, hr);
+    return hr;
   }
   HRESULT
   ReleaseSync(ID3D11Resource *pResource, UINT64 Key) override {
+    auto entered = std::chrono::steady_clock::now();
     std::lock_guard<d3d11_device_mutex> lock(mutex);
+    auto locked = std::chrono::steady_clock::now();
+    auto signalled = locked;
+    bool signalQueued = false;
     auto resource = GetResourceCommon(pResource);
-    if (!resource->keyedMutex())
+    if (!resource->keyedMutex()) {
+      DEBUG("share: ReleaseSync on a resource without a keyed mutex: ", pResource);
       return DXGI_ERROR_INVALID_CALL;
-    return resource->keyedMutex()->release(
+    }
+    // Snapshot before the signal Flush so these categories describe app ownership,
+    // including contention entering ReleaseSync, separately from release enqueue.
+    auto &diagnostics = *mutex.ownership_diagnostics;
+    auto waits_before_release = diagnostics.snapshot();
+    auto release_entered_tick = GetTickCount64();
+    auto release_fence = resource->keyedMutex()->nextReleaseFence();
+    auto window = ownership_windows_.find(resource->keyedMutex()->globalHandle());
+    HRESULT hr = resource->keyedMutex()->release(
         [&](uint64_t fence) {
           InvalidateCurrentPass(true);
           EmitOP([event = resource->keyedMutex()->sharedEvent(), fence](ArgumentEncodingContext &enc) mutable {
             enc.signalEvent(std::move(event), fence);
           });
           Flush();
+          signalled = std::chrono::steady_clock::now();
+          signalQueued = true;
         },
         Key
     );
+    auto finished = std::chrono::steady_clock::now();
+    auto milliseconds = [](auto duration) { return std::chrono::duration<double, std::milli>(duration).count(); };
+    if (milliseconds(finished - entered) >= 10.0 || hr != S_OK) {
+      static std::atomic<uint64_t> slowOrFailed = {0};
+      uint64_t count = slowOrFailed.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (count <= 5 || count % 128 == 0) {
+        WARN("ReleaseSync timing: handle=", resource->keyedMutex()->globalHandle(), " key=", Key,
+             " hr=", hr, " lock_ms=", milliseconds(locked - entered),
+             " enqueue_ms=", milliseconds(signalled - locked), " owner_ms=", milliseconds(finished - signalled),
+             " signal_queued=", signalQueued, " count=", count);
+      }
+    }
+    if (hr == S_OK && window != ownership_windows_.end()) {
+      auto owned_ms = milliseconds(locked - window->second.ready);
+      if (owned_ms >= 10.0) {
+        uint64_t count = ++owned_wait_samples_;
+        if (count <= 8 || count % 128 == 0) {
+          auto delta_ms = [&](unsigned kind) {
+            return double(waits_before_release.ns[kind] - window->second.waits.ns[kind]) / 1e6;
+          };
+          auto calls = [&](unsigned kind) {
+            return waits_before_release.calls[kind] - window->second.waits.calls[kind];
+          };
+          WARN("KeyedMutex owned waits: pid=", GetCurrentProcessId(), " caller=", GetCurrentThreadId(),
+               " handle=", resource->keyedMutex()->globalHandle(), " acquired_tick_ms=", window->second.tick,
+               " release_entered_tick_ms=", release_entered_tick, " release_fence=", release_fence,
+               " app_owned_ms=", owned_ms,
+               " context_lock_ms=", delta_ms(OwnershipWaitDiagnostics::ContextLock),
+               " flush_ms=", delta_ms(OwnershipWaitDiagnostics::Flush),
+               " chunk_capacity_ms=", delta_ms(OwnershipWaitDiagnostics::ChunkCapacity),
+               " cpu_fence_ms=", delta_ms(OwnershipWaitDiagnostics::CPUFence),
+               " frame_latency_ms=", delta_ms(OwnershipWaitDiagnostics::FrameLatency),
+               " swapchain_latency_ms=", delta_ms(OwnershipWaitDiagnostics::SwapchainLatency),
+               " present_ms=", delta_ms(OwnershipWaitDiagnostics::Present),
+               " lock_calls=", calls(OwnershipWaitDiagnostics::ContextLock),
+               " flush_calls=", calls(OwnershipWaitDiagnostics::Flush),
+               " capacity_calls=", calls(OwnershipWaitDiagnostics::ChunkCapacity),
+               " cpu_fence_calls=", calls(OwnershipWaitDiagnostics::CPUFence),
+               " frame_latency_calls=", calls(OwnershipWaitDiagnostics::FrameLatency),
+               " swapchain_latency_calls=", calls(OwnershipWaitDiagnostics::SwapchainLatency),
+               " present_calls=", calls(OwnershipWaitDiagnostics::Present), " count=", count);
+        }
+      }
+      ownership_windows_.erase(window);
+      diagnostics.active.fetch_sub(1, std::memory_order_relaxed);
+    }
+    LogKeyedMutexCall("ReleaseSync", resource->keyedMutex()->globalHandle(), Key, hr);
+    return hr;
   }
 
 private:
+  /* Debug log of keyed mutex use: the first calls, then every 1000th, and
+   * every failure. */
+  void
+  LogKeyedMutexCall(const char *call, D3DKMT_HANDLE handle, UINT64 key, HRESULT hr) {
+    uint64_t count = keyed_mutex_calls_++;
+    if (hr != S_OK || count < 64 || count % 1000 == 0)
+      DEBUG("share: ", call, " mutex 0x", str::format(std::hex, handle), " key ", key, " -> 0x",
+            str::format(std::hex, (uint32_t)hr), " (call ", count, ")");
+  }
+  struct OwnershipWindow {
+    OwnershipWaitDiagnostics::Snapshot waits;
+    std::chrono::steady_clock::time_point ready;
+    uint64_t tick;
+  };
+  // Uses the same context serialization contract as command submission.
+  std::unordered_map<D3DKMT_HANDLE, OwnershipWindow> ownership_windows_;
+  uint64_t owned_wait_samples_ = 0;
+  std::atomic<uint64_t> keyed_mutex_calls_ = 0;
   std::vector<Com<MTLD3D11OcclusionQuery>> pending_occlusion_queries;
   CommandQueue &cmd_queue;
   ContextInternalState ctx_state;
   std::atomic<uint32_t> refcount = 0;
   D3D11Multithread d3dmt_;
   bool ignore_map_flag_no_wait_;
+  Com<MTLD3D11DeviceContextState, false> state_object_;
 };
 
 std::unique_ptr<MTLD3D11DeviceContextBase>

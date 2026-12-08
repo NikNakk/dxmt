@@ -17,6 +17,12 @@
  */
 
 #include "dxmt_context.hpp"
+#include "dxmt_native_interop.h"
+#include <mutex>
+#include "util_env.hpp"
+#include <string>
+#include <cstdio>
+#include <algorithm>
 #include "Metal.hpp"
 #include "dxmt_command_queue.hpp"
 #include "dxmt_deptrack.hpp"
@@ -35,6 +41,7 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
     emulated_cmd(device, lib, *this),
     clear_rt_cmd(device, *this),
     blit_depth_stencil_cmd(device, lib, *this),
+    rate_map_unwarp_cmd(device, lib, *this),
     clear_uav_cmd(device, *this),
     mv_scale_cmd(device, lib, *this),
     tile_barrier_cmd(device, lib, *this),
@@ -295,6 +302,8 @@ template void ArgumentEncodingContext::encodeShaderResources<PipelineStage::Pixe
     const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments, uint64_t argument_buffer_offset
 );
 
+static bool rateMapLayoutPass(const RenderEncoderData *data);
+
 inline uint64_t
 TextureMetadata(uint32_t array_length, float min_lod) {
   return ((uint64_t)array_length << 32) | (uint64_t)std::bit_cast<uint32_t>(min_lod);
@@ -331,6 +340,11 @@ ArgumentEncodingContext::encodeShaderResources(
       break;
     }
     case SM50BindingType::SRV: {
+      if constexpr (stage == PipelineStage::Pixel) {
+        static const bool resource_mask_enabled = env::getEnvVar("DXMT_RATE_MAP_RESOURCE_READ") == "1";
+        if (resource_mask_enabled && arg.SM50BindingSlot < 128)
+          currentRenderEncoder()->current_read_slots[arg.SM50BindingSlot / 32] &= ~(1u << (arg.SM50BindingSlot % 32));
+      }
       auto slot = 128 * unsigned(stage) + arg.SM50BindingSlot;
       auto &srv = resview_[slot];
 
@@ -355,9 +369,55 @@ ArgumentEncodingContext::encodeShaderResources(
         } else if (srv.texture.ptr()) {
           assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
           auto viewIdChecked = srv.texture->checkViewUseArray(srv.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
-          encoded_buffer[arg.StructurePtrOffset] =
-              access<stage>(srv.texture, viewIdChecked, ResourceAccess::Read).gpuResourceID;
-          encoded_buffer[arg.StructurePtrOffset + 1] = TextureMetadata(srv.texture->arrayLength(viewIdChecked), 0);
+          auto &bound_view = access<stage>(srv.texture, viewIdChecked, ResourceAccess::Read);
+          encoded_buffer[arg.StructurePtrOffset] = bound_view.gpuResourceID;
+          if (tbdr_audit.active && stage == PipelineStage::Pixel && tbdrAuditDetailRow())
+            tbdrAuditLog("srv encoder=%llu frame=%llu stage=%u slot=%u resource=%p allocation=%p native=%llx view=%u",
+              (unsigned long long)currentRenderEncoder()->id, (unsigned long long)currentFrameId(),
+              unsigned(stage), unsigned(arg.SM50BindingSlot), srv.texture.ptr(), bound_view.allocation,
+              (unsigned long long)bound_view.texture.handle, unsigned(viewIdChecked));
+          uint32_t array_length = srv.texture->arrayLength(viewIdChecked);
+          if ((stage == PipelineStage::Pixel || stage == PipelineStage::Compute) && srv.texture->rate_map_layout) {
+            // Two read layouts per pass: gaze foveation makes a new map as the gaze moves, so a
+            // pass can read this frame's target and one rendered under an earlier map (a
+            // temporal history). A third stays untranslated.
+            auto &read = stage == PipelineStage::Compute ? static_cast<ComputeEncoderData *>(encoder_current)->rate_map_read
+                                                         : currentRenderEncoder()->rate_map_read;
+            auto &read2 = stage == PipelineStage::Compute ? static_cast<ComputeEncoderData *>(encoder_current)->rate_map_read2
+                                                          : currentRenderEncoder()->rate_map_read2;
+            if (!read)
+              read = srv.texture->rate_map_layout;
+            else if (!read2 && read.handle != srv.texture->rate_map_layout.handle)
+              read2 = srv.texture->rate_map_layout;
+            static const unsigned long warp_debug = std::strtoul(env::getEnvVar("DXMT_STAY_WARPED_DEBUG").c_str(), nullptr, 10);
+            if (read.handle == srv.texture->rate_map_layout.handle && !(warp_debug & 2)) {
+              array_length |= 0x80000000u;
+              // Same layout as this mapped pass: own-pixel loads need no translation.
+              if (stage == PipelineStage::Pixel && !(warp_debug & 5)) {
+                auto render = currentRenderEncoder();
+                if (!render->base_foveation_target && rateMapLayoutPass(render) &&
+                    render->rate_map_positions.handle == srv.texture->rate_map_layout.handle)
+                  array_length |= 0x40000000u;
+              }
+            }
+            else if (read2.handle == srv.texture->rate_map_layout.handle && !(warp_debug & 2))
+              array_length |= 0xa0000000u;
+            else if (read.handle != srv.texture->rate_map_layout.handle && read2.handle != srv.texture->rate_map_layout.handle)
+              WARN("Rate-map read: third layout in one pass left untranslated");
+            if (sceneTraceEnabled())
+              sceneTrace("rate_map_read encoder=%llu stage=%u slot=%u translated=%u", (unsigned long long)encoder_current->id,
+                         unsigned(stage), unsigned(arg.SM50BindingSlot), unsigned(array_length >> 31));
+          }
+          if constexpr (stage == PipelineStage::Pixel) {
+            static const bool resource_mask_enabled = env::getEnvVar("DXMT_RATE_MAP_RESOURCE_READ") == "1";
+            if (resource_mask_enabled && arg.SM50BindingSlot < 128 && (array_length & 0x80000000u))
+              currentRenderEncoder()->current_read_slots[arg.SM50BindingSlot / 32] |= 1u << (arg.SM50BindingSlot % 32);
+          }
+          encoded_buffer[arg.StructurePtrOffset + 1] = TextureMetadata(array_length, 0);
+          if (layoutAuditFrame(currentFrameId()))
+            layoutAudit("bind frame=%llu encoder=%llu stage=%u kind=srv slot=%u resource=%p layout=%u translated=%u", (unsigned long long)currentFrameId(),
+                        (unsigned long long)(encoder_current ? encoder_current->id : 0), unsigned(stage), unsigned(arg.SM50BindingSlot), srv.texture.ptr(),
+                        unsigned(bool(srv.texture->rate_map_layout)), unsigned(array_length >> 30));
           makeResident<stage, kind>(srv.texture.ptr(), viewIdChecked);
         } else {
           encoded_buffer[arg.StructurePtrOffset] = 0;
@@ -397,6 +457,17 @@ ArgumentEncodingContext::encodeShaderResources(
           auto viewIdChecked = uav.texture->checkViewUseArray(uav.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
           encoded_buffer[arg.StructurePtrOffset] = access<stage>(uav.texture, viewIdChecked, access_flags).gpuResourceID;
           encoded_buffer[arg.StructurePtrOffset + 1] = TextureMetadata(uav.texture->arrayLength(viewIdChecked), 0);
+          if (layoutAuditFrame(currentFrameId()))
+            layoutAudit("bind frame=%llu encoder=%llu stage=%u kind=uav slot=%u resource=%p write=%u layout=%u", (unsigned long long)currentFrameId(),
+                        (unsigned long long)(encoder_current ? encoder_current->id : 0), unsigned(stage), unsigned(arg.SM50BindingSlot), uav.texture.ptr(),
+                        unsigned(write), unsigned(bool(uav.texture->rate_map_layout)));
+          // A shader writes UAVs at logical coordinates (SV_Position is translated in a mapped
+          // pass, and compute has no map), so what it writes is in ordinary layout. A layout
+          // tag left from an earlier mapped render pass would send later reads through the
+          // map: UE4 under gaze foveation writes a 5600x2856 lighting target from compute,
+          // and its stale tag sampled the wrong eye.
+          if (write && uav.texture->rate_map_layout)
+            uav.texture->rate_map_layout = {};
           makeResident<stage, kind>(uav.texture.ptr(), viewIdChecked, read, write);
         } else {
           encoded_buffer[arg.StructurePtrOffset] = 0;
@@ -476,11 +547,16 @@ ArgumentEncodingContext::clearColor(Rc<Texture> &&texture, uint64_t viewId, unsi
   encoder_info->color = color;
   SanitizeRTVClearColor(texture->pixelFormat(viewId), encoder_info->color);
   encoder_info->array_length = arrayLength;
-  encoder_info->width = texture->width();
-  encoder_info->height = texture->height();
+  encoder_info->width = texture->width(viewId);
+  encoder_info->height = texture->height(viewId);
   encoder_current = encoder_info;
 
   encoder_info->attachment = access(texture, viewId, ResourceAccess::Write);
+  // Uniform contents read the same in any layout. Tagging them with the current map spares
+  // a relayout when a mapped pass draws over the clear.
+  static const bool rate_map_read = env::getEnvVar("DXMT_RATE_MAP_READ") == "1";
+  if (rate_map_read && texture->miplevelCount() == 1 && texture->arrayLength() == 1 && texture->sampleCount() == 1)
+    texture->rate_map_layout = rate_map_positions;
 
   currentFrameStatistics().clear_pass_count++;
 
@@ -500,8 +576,8 @@ ArgumentEncodingContext::clearDepthStencil(
   encoder_info->clear_dsv = flag & DepthStencilPlanarFlags(texture->pixelFormat());
   encoder_info->depth_stencil = {depth, stencil};
   encoder_info->array_length = arrayLength;
-  encoder_info->width = texture->width();
-  encoder_info->height = texture->height();
+  encoder_info->width = texture->width(viewId);
+  encoder_info->height = texture->height(viewId);
   encoder_current = encoder_info;
 
   encoder_info->attachment = access(texture, viewId, ResourceAccess::Write);
@@ -525,6 +601,8 @@ ArgumentEncodingContext::resolveTexture(
 
   encoder_info->src = access(src, src_view, ResourceAccess::Read);
   encoder_info->dst = access(dst, dst_view, ResourceAccess::Write);
+  // A resolve is texel-for-texel, so the destination inherits the source's layout.
+  dst->rate_map_layout = src->rate_map_layout;
 
   endPass();
 };
@@ -584,6 +662,10 @@ ArgumentEncodingContext::upscaleTemporal(
   if (exposure) {
     encoder_info->exposure = access(exposure, exposure->fullView, ResourceAccess::Read).texture;
   }
+  sceneTrace("upscale encoder=%llu input=%llx depth=%llx motion=%llx output=%llx content_width=%u content_height=%u",
+      (unsigned long long)encoder_info->id, (unsigned long long)encoder_info->input.handle,
+      (unsigned long long)encoder_info->depth.handle, (unsigned long long)encoder_info->motion_vector.handle,
+      (unsigned long long)encoder_info->output.handle, props.input_content_width, props.input_content_height);
   endPass();
 }
 
@@ -633,6 +715,11 @@ ArgumentEncodingContext::startRenderPass(
   assert(!encoder_current);
   auto encoder_info = allocate<RenderEncoderData>();
   encoder_info->type = EncoderType::Render;
+  if (!stay_warped_ready) prepareStayWarped();
+  if (rasterization_rate_map)
+    encoder_info->rasterization_rate_map = rasterization_rate_map;
+  encoder_info->rate_map_positions=rate_map_positions;
+  encoder_info->rate_map_logical_size=rate_map_logical_size;
   encoder_info->encoder_id_vertex = nextEncoderId();
   encoder_info->fence_wait_vertex = {};
   encoder_info->fence_update_vertex = {encoder_info->encoder_id_vertex};
@@ -698,9 +785,216 @@ ArgumentEncodingContext::startBlitPass() {
   return encoder_info;
 }
 
+bool
+ArgumentEncodingContext::prepareBaseFoveation(unsigned width, unsigned height) {
+  if(base_foveation_hidden && width==base_foveation_size.width && height==base_foveation_size.height) return true;
+  WMTBaseFoveation bundle={};
+  MTLDevice_newBaseFoveation(device_.handle,width,height,base_foveation_pipeline.handle,&bundle);
+  WMT::Reference<WMT::Object> map(bundle.map);
+  WMT::Reference<WMT::Buffer> forward(bundle.forward);
+  WMT::Reference<WMT::ComputePipelineState> pipeline(bundle.pipeline);
+  WMTSize logical={};
+  WMT::Reference<WMT::Buffer> inverse(map ? MTLDevice_rateMapInversePositions(device_.handle,map.handle,&logical) : 0);
+  if(!map || !forward || !pipeline || !inverse) return false;
+  // Full logical allocation in this first prototype; only the mapped physical region is shaded.
+  WMTTextureInfo desc={};desc.width=width;desc.height=height;desc.depth=1;desc.array_length=1;
+  desc.type=WMTTextureType2D;desc.pixel_format=WMTPixelFormatRGBA8Unorm;desc.mipmap_level_count=1;desc.sample_count=1;
+  desc.usage=WMTTextureUsage(WMTTextureUsageRenderTarget|WMTTextureUsageShaderRead);
+  desc.options=WMTResourceStorageModePrivate;
+  Rc<Texture> hidden=new Texture(desc,device_);
+  auto allocation=hidden->allocate(TextureAllocationFlag::GpuPrivate);
+  if(!allocation || !allocation->texture()) return false;
+  hidden->rename(std::move(allocation));
+  base_foveation_map=std::move(map);base_foveation_forward=std::move(forward);
+  base_foveation_inverse=std::move(inverse);base_foveation_pipeline=std::move(pipeline);
+  base_foveation_hidden=std::move(hidden);base_foveation_size=logical;
+  Logger::info(str::format("DXMT base foveation prepared logical=",width,"x",height,
+      " physical=",bundle.physical_size.width,"x",bundle.physical_size.height));
+  return true;
+}
+
+// DXMT_STAY_WARPED=WIDTHxHEIGHT: bind one fixed two-peak map for the whole session.
+// Only passes of exactly that size that satisfy rateMapLayoutPass use it.
+void
+ArgumentEncodingContext::prepareStayWarped() {
+  stay_warped_ready=true;
+  auto size=env::getEnvVar("DXMT_STAY_WARPED");
+  unsigned width=0,height=0,rate=50;
+  if(size.empty() || std::sscanf(size.c_str(),"%ux%u",&width,&height)!=2 ||
+      env::getEnvVar("DXMT_RATE_MAP_POSITION")!="1" || env::getEnvVar("DXMT_RATE_MAP_READ")!="1") return;
+  if(auto value=env::getEnvVar("DXMT_STAY_WARPED_RATE");!value.empty()) rate=unsigned(std::strtod(value.c_str(),nullptr)*100+.5);
+  WMT::Reference<WMT::Object> map(MTLDevice_newStereoRateMap(device_.handle,width,height,rate));
+  WMTSize logical={};
+  WMT::Reference<WMT::Buffer> positions(map ? MTLDevice_rateMapInversePositions(device_.handle,map.handle,&logical) : 0);
+  if(!map || !positions || logical.width!=width || logical.height!=height) {
+    Logger::warn("Stay-warped profile unavailable");return;
+  }
+  rasterization_rate_map=std::move(map);rate_map_positions=std::move(positions);rate_map_logical_size=logical;
+  Logger::info(str::format("STAY_WARPED map ",width,"x",height," peripheral_rate=",rate,"%"));
+}
+
+// A render pass whose attachments end up in its rate map's physical layout.
+// Depth/MSAA only under the explicit attachment diagnostic. depth_format is the depth
+// texture's format when there is depth; stencil means stencil on that same texture.
+static bool
+rateMapLayoutPass(bool positions, bool excluded, unsigned targets, bool depth, bool stencil, WMTPixelFormat depth_format,
+                  unsigned samples, unsigned layers, unsigned width, unsigned height, WMTSize logical) {
+  static const bool attachment_probe=env::getEnvVar("DXMT_RATE_MAP_ATTACHMENT_PROBE")=="1";
+  // The automatic stereo profile also maps multi-target and two-layer (one per eye)
+  // passes and declines swapchain passes.
+  static const bool stay_warped=!env::getEnvVar("DXMT_STAY_WARPED").empty();
+  static const unsigned max_layers=[]{auto v=env::getEnvVar("DXMT_STAY_WARPED_LAYERS");return v.empty()?2u:unsigned(std::strtoul(v.c_str(),nullptr,10));}();
+  const bool attachment_supported=(!depth && !stencil && samples==1) ||
+      (attachment_probe && depth &&
+       ((!stencil && depth_format==WMTPixelFormatDepth32Float) || (stencil && depth_format==WMTPixelFormatDepth32Float_Stencil8)) &&
+       (samples==1 || samples==2 || samples==4 || (stay_warped && max_layers>1 && samples==8)));
+  if(excluded) return false;
+  return positions &&
+      (targets==1 || (stay_warped && targets>1) || (attachment_probe && targets==0 && depth)) &&
+      attachment_supported && layers<=(stay_warped ? max_layers : 1) && width==logical.width && height==logical.height;
+}
+
+static bool
+rateMapLayoutPass(const RenderEncoderData *data) {
+  const bool depth=bool(data->depth.attachment), stencil=bool(data->stencil.attachment);
+  // Stencil maps only on the depth texture itself.
+  if(stencil && data->stencil.attachment!=data->depth.attachment) return false;
+  return rateMapLayoutPass(bool(data->rate_map_positions),data->rate_map_excluded,data->render_target_count,depth,stencil,
+      depth?data->depth.attachment->allocation->descriptor->pixelFormat():WMTPixelFormatInvalid,
+      data->tile_barrier_pso_key.raster_sample_count,data->render_target_array_length,
+      data->render_target_width,data->render_target_height,data->rate_map_logical_size);
+}
+
+bool
+ArgumentEncodingContext::willMapRenderPass(bool excluded, unsigned targets, bool depth, bool stencil, WMTPixelFormat depth_format,
+                                           unsigned samples, unsigned layers, unsigned width, unsigned height) {
+  if(!stay_warped_ready) prepareStayWarped();
+  return rateMapLayoutPass(bool(rate_map_positions),excluded,targets,depth,stencil,depth_format,samples,layers,width,height,
+                           rate_map_logical_size);
+}
+
+// Before a mapped pass loads a colour target holding another layout (ordinary, or an
+// earlier gaze map's), rewrite it into the pass's layout, so that what the pass leaves
+// undrawn or blends over is in the layout its tag will claim.
+void
+ArgumentEncodingContext::relayoutForMappedPass(const Rc<Texture> &target) {
+  if(!rate_map_positions || target->rate_map_layout.handle==rate_map_positions.handle) return;
+  const auto from=target->rate_map_layout.handle;
+  bool done=rate_map_unwarp_cmd.relayout(target,rate_map_positions);
+  if(layoutAuditFrame(currentFrameId()))
+    layoutAudit("relayout frame=%llu resource=%p from=%p to=%p done=%u",(unsigned long long)currentFrameId(),target.ptr(),
+                (void *)from,(void *)rate_map_positions.handle,unsigned(done));
+}
+
+// Stay-warped foveation: the busiest render-target sizes of the last completed frame,
+// for DXMT_GUID_RATE_MAP_SCENE_SIZES on the device (d3d11_device.cpp).
+namespace {
+std::mutex scene_sizes_lock;
+DXMT_RATE_MAP_SCENE_SIZES scene_sizes_published = {};
+}
+void
+rateMapSceneSizes(DXMT_RATE_MAP_SCENE_SIZES *out) {
+  std::lock_guard<std::mutex> lock(scene_sizes_lock);
+  *out = scene_sizes_published;
+}
+
+void
+ArgumentEncodingContext::countSceneSize(const RenderEncoderData *render) {
+  static const bool enabled = !env::getEnvVar("DXMT_STAY_WARPED").empty();
+  if (!enabled) return;
+  if (frame_id_ != scene_sizes_frame_) {
+    if (!scene_sizes_.empty()) {
+      std::sort(scene_sizes_.begin(), scene_sizes_.end(), [](auto &a, auto &b) { return a.draws > b.draws; });
+      DXMT_RATE_MAP_SCENE_SIZES out = {};
+      out.frame = scene_sizes_frame_;
+      for (unsigned i = 0; i < 4 && i < scene_sizes_.size(); ++i)
+        out.sizes[i] = {scene_sizes_[i].width, scene_sizes_[i].height, scene_sizes_[i].draws, scene_sizes_[i].passes};
+      std::lock_guard<std::mutex> lock(scene_sizes_lock);
+      scene_sizes_published = out;
+    }
+    scene_sizes_.clear();
+    scene_sizes_frame_ = frame_id_;
+  }
+  // The explicit depth/MSAA path can foveate multisampled scene targets too.
+  // Omitting them here prevents the runtime-map provider from ever following
+  // their size, even though the render pass itself supports the map.
+  static const bool attachment_probe = env::getEnvVar("DXMT_RATE_MAP_ATTACHMENT_PROBE") == "1";
+  if (render->render_target_count == 0 ||
+      (render->tile_barrier_pso_key.raster_sample_count != 1 && !attachment_probe)) return;
+  uint32_t draws = 0;
+  for (auto cmd = reinterpret_cast<const wmtcmd_base *>(&render->cmd_head); cmd;
+       cmd = reinterpret_cast<const wmtcmd_base *>(const_cast<WMTMemoryPointer &>(cmd->next).get()))
+    if (cmd->type == WMTRenderCommandDraw || cmd->type == WMTRenderCommandDrawIndexed ||
+        cmd->type == WMTRenderCommandDrawIndirect || cmd->type == WMTRenderCommandDrawIndexedIndirect)
+      ++draws;
+  if (!draws) return;
+  for (auto &entry : scene_sizes_)
+    if (entry.width == render->render_target_width && entry.height == render->render_target_height) {
+      entry.draws += draws; ++entry.passes;
+      return;
+    }
+  scene_sizes_.push_back({render->render_target_width, render->render_target_height, draws, 1});
+}
+
 void
 ArgumentEncodingContext::endPass() {
   assert(encoder_current);
+  Rc<Texture> base_target;
+  uint64_t base_view=0;
+  if(encoder_current->type==EncoderType::Render && encoder_last->type==EncoderType::Clear) {
+    auto render=static_cast<RenderEncoderData *>(encoder_current);
+    auto clear=static_cast<ClearEncoderData *>(encoder_last);
+    unsigned draws=0;bool supported=true;
+    if(render->base_foveation_target && !render->rasterization_rate_map && !render->use_visibility_result &&
+        !render->use_geometry && !render->use_tessellation && !render->use_emulated_so &&
+        !clear->clear_dsv && clear->attachment==render->colors[0].attachment &&
+        clear->width==render->render_target_width && clear->height==render->render_target_height && clear->array_length<=1) {
+      for(auto cmd=reinterpret_cast<const wmtcmd_base *>(&render->cmd_head);cmd;
+          cmd=reinterpret_cast<const wmtcmd_base *>(const_cast<WMTMemoryPointer &>(cmd->next).get())) {
+        if(cmd->type==WMTRenderCommandDraw || cmd->type==WMTRenderCommandDrawIndexed) ++draws;
+        else if(cmd->type==WMTRenderCommandDrawIndirect || cmd->type==WMTRenderCommandDrawIndexedIndirect ||
+            cmd->type==WMTRenderCommandDrawMeshThreadgroups || cmd->type==WMTRenderCommandDrawMeshThreadgroupsIndirect ||
+            cmd->type==WMTRenderCommandExecuteCommandsInBuffer || cmd->type==WMTRenderCommandDispatchThreadsPerTile)
+          supported=false;
+      }
+      if(draws==1 && supported && prepareBaseFoveation(render->render_target_width,render->render_target_height)) {
+        base_target=render->base_foveation_target;base_view=render->base_foveation_view;
+        render->colors[0].attachment=access<PipelineStage::Pixel>(base_foveation_hidden,base_foveation_hidden->fullView,ResourceAccess::Write);
+        render->colors[0].load_action=WMTLoadActionClear;render->colors[0].clear_color=clear->color;
+        render->rasterization_rate_map=base_foveation_map;render->rate_map_positions=base_foveation_inverse;
+        render->rate_map_logical_size=base_foveation_size;
+      }
+    }
+  }
+  if(encoder_current->type==EncoderType::Render && layoutAuditFrame(currentFrameId())) {
+    auto render=static_cast<RenderEncoderData *>(encoder_current);
+    layoutAudit("pass frame=%llu encoder=%llu width=%u height=%u colors=%u samples=%u depth=%u mapped=%u positions=%p read=%p read2=%p target0=%p target0_layout=%p after_clear=%u",(unsigned long long)currentFrameId(),
+        (unsigned long long)render->id,render->render_target_width,render->render_target_height,unsigned(render->render_target_count),
+        unsigned(render->tile_barrier_pso_key.raster_sample_count),unsigned(bool(render->depth.attachment)),unsigned(!base_target && rateMapLayoutPass(render)),
+        (void *)render->rate_map_positions.handle,(void *)render->rate_map_read.handle,(void *)render->rate_map_read2.handle,
+        render->rate_map_targets[0].ptr(),render->rate_map_targets[0]?(void *)render->rate_map_targets[0]->rate_map_layout.handle:nullptr,
+        unsigned(encoder_last && encoder_last->type==EncoderType::Clear));
+  }
+  if(encoder_current->type==EncoderType::Render) {
+    auto render=static_cast<RenderEncoderData *>(encoder_current);
+    countSceneSize(render);
+    {
+      // Same conditions as the mapped-position pass at encode time. Automatic
+      // base foveation restores ordinary layout itself.
+      const bool mapped=!base_target && rateMapLayoutPass(render);
+      for(auto &target:render->rate_map_targets) if(target) {
+        target->rate_map_layout=mapped ? render->rate_map_positions : WMT::Reference<WMT::Buffer>();
+        target=nullptr;
+      }
+    }
+    if(render->rate_map_depth_target) {
+      // Depth and stencil share the texture. A mapped pass leaves it in mapped
+      // layout; an ordinary pass that can write either plane restores ordinary layout.
+      if(!base_target && rateMapLayoutPass(render)) render->rate_map_depth_target->rate_map_layout=render->rate_map_positions;
+      else if((render->dsv_readonly_flags&3)!=3) render->rate_map_depth_target->rate_map_layout={};
+      render->rate_map_depth_target=nullptr;
+    }
+  }
   encoder_last->next = encoder_current;
   encoder_last = encoder_current;
 
@@ -732,6 +1026,24 @@ ArgumentEncodingContext::endPass() {
 
   encoder_current = nullptr;
   encoder_count_++;
+  if(base_target) {
+    auto compute=static_cast<ComputeEncoderData *>(startComputePass(0));
+    compute->base_foveation_forward=base_foveation_forward;
+    compute->base_foveation_pipeline=base_foveation_pipeline;
+    auto &pso=encodeComputeCommand<wmtcmd_compute_setpso>();
+    pso.type=WMTComputeCommandSetPSO;pso.pso=base_foveation_pipeline;pso.threadgroup_size={8,8,1};
+    auto &src=access(base_foveation_hidden,base_foveation_hidden->fullView,ResourceAccess::Read);
+    auto &dst=access(base_target,base_view,ResourceAccess::Write);
+    auto &src_cmd=encodeComputeCommand<wmtcmd_compute_settexture>();
+    src_cmd.type=WMTComputeCommandSetTexture;src_cmd.index=0;src_cmd.texture=src.texture;
+    auto &dst_cmd=encodeComputeCommand<wmtcmd_compute_settexture>();
+    dst_cmd.type=WMTComputeCommandSetTexture;dst_cmd.index=1;dst_cmd.texture=dst.texture;
+    auto &buffer=encodeComputeCommand<wmtcmd_compute_setbuffer>();
+    buffer.type=WMTComputeCommandSetBuffer;buffer.index=0;buffer.offset=0;buffer.buffer=base_foveation_forward;
+    auto &dispatch=encodeComputeCommand<wmtcmd_compute_dispatch>();
+    dispatch.type=WMTComputeCommandDispatchThreads;dispatch.size={base_foveation_size.width,base_foveation_size.height,1};
+    endPass();
+  }
 }
 
 std::pair<WMT::Buffer, size_t>
@@ -860,6 +1172,175 @@ ArgumentEncodingContext::$$setEncodingContext(uint64_t seq_id, uint64_t frame_id
 
 constexpr unsigned kEncoderOptimizerThreshold = 64;
 
+namespace {
+
+// DXMT_ENCODER_LABELS=1: name each render and compute encoder by what it does, so a Metal
+// System Trace can tell passes apart (the default labels are positional).
+bool
+encoderLabelsEnabled() {
+  static const bool enabled = env::getEnvVar("DXMT_ENCODER_LABELS") == "1";
+  return enabled;
+}
+
+char
+loadCode(WMTLoadAction a) {
+  return a == WMTLoadActionClear ? 'C' : a == WMTLoadActionLoad ? 'L' : 'x';
+}
+
+const char *
+storeCode(WMTStoreAction a) {
+  switch (a) {
+  case WMTStoreActionStore:
+    return "S";
+  case WMTStoreActionMultisampleResolve:
+    return "R";
+  case WMTStoreActionStoreAndMultisampleResolve:
+    return "SR";
+  default:
+    return "x";
+  }
+}
+
+template <typename Head>
+void
+countCommands(const Head *head, uint16_t first, uint16_t last, unsigned &matched, unsigned &total) {
+  for (auto cmd = reinterpret_cast<const wmtcmd_base *>(head); cmd;
+       cmd = reinterpret_cast<const wmtcmd_base *>(const_cast<WMTMemoryPointer &>(cmd->next).get())) {
+    total++;
+    if (cmd->type >= first && cmd->type <= last)
+      matched++;
+  }
+}
+
+// "R 1400x1428x2 s2 c0=115:L/S c1=70:C/x d=260:L/S draws=12": size x array length, raster
+// sample count, then per attachment the Metal pixel format and load/store actions
+// (L load, C clear, x don't care; S store, R resolve, SR store and resolve).
+std::string
+renderLabel(RenderEncoderData *data) {
+  char buf[512];
+  int n = snprintf(
+      buf, sizeof(buf), "R %ux%ux%u s%u", data->render_target_width, data->render_target_height,
+      (unsigned)data->render_target_array_length, (unsigned)data->tile_barrier_pso_key.raster_sample_count
+  );
+  auto attachment = [&](const char *name, WMT::Texture tex, WMTLoadAction load, WMTStoreAction store) {
+    if (!tex || n >= (int)sizeof(buf))
+      return;
+    n += snprintf(
+        buf + n, sizeof(buf) - n, " %s=%u:%c/%s", name, (unsigned)tex.pixelFormat(), loadCode(load), storeCode(store)
+    );
+    if (n < (int)sizeof(buf) && (tex.width() != data->render_target_width || tex.height() != data->render_target_height))
+      n += snprintf(buf + n, sizeof(buf) - n, "@%llux%llu", (unsigned long long)tex.width(),
+                    (unsigned long long)tex.height());
+  };
+  for (unsigned i = 0; i < std::size(data->colors); i++) {
+    auto &c = data->colors[i];
+    if (!c.attachment)
+      continue;
+    char name[4] = {'c', char('0' + i), 0, 0};
+    attachment(name, c.attachment.texture(), c.load_action, c.store_action);
+  }
+  if (data->depth.attachment)
+    attachment("d", data->depth.attachment.texture(), data->depth.load_action, data->depth.store_action);
+  if (data->stencil.attachment && !data->depth.attachment)
+    attachment("st", data->stencil.attachment.texture(), data->stencil.load_action, data->stencil.store_action);
+  else if (data->stencil.attachment && n < (int)sizeof(buf))
+    n += snprintf(buf + n, sizeof(buf) - n, " st=%c/%s", loadCode(data->stencil.load_action),
+                  storeCode(data->stencil.store_action));
+  // Draw kinds: d direct, i indexed, x indirect, g geometry-shader emulation, t tessellation
+  // emulation; kv thousands of vertices (index count x instances) for direct and indexed draws.
+  unsigned direct = 0, indexed = 0, indirect = 0, geometry = 0, tess = 0, mesh = 0, max_instances = 0;
+  uint64_t vertices = 0;
+  for (auto cmd = reinterpret_cast<const wmtcmd_base *>(&data->cmd_head); cmd;
+       cmd = reinterpret_cast<const wmtcmd_base *>(const_cast<WMTMemoryPointer &>(cmd->next).get())) {
+    switch (cmd->type) {
+    case WMTRenderCommandDraw: {
+      auto d = reinterpret_cast<const wmtcmd_render_draw *>(cmd);
+      direct++;
+      vertices += d->vertex_count * d->instance_count;
+      max_instances = std::max(max_instances, d->instance_count);
+      break;
+    }
+    case WMTRenderCommandDrawIndexed: {
+      auto d = reinterpret_cast<const wmtcmd_render_draw_indexed *>(cmd);
+      indexed++;
+      vertices += d->index_count * d->instance_count;
+      max_instances = std::max(max_instances, d->instance_count);
+      break;
+    }
+    case WMTRenderCommandDrawIndirect:
+    case WMTRenderCommandDrawIndexedIndirect:
+      indirect++;
+      break;
+    case WMTRenderCommandDrawMeshThreadgroups:
+    case WMTRenderCommandDrawMeshThreadgroupsIndirect:
+      mesh++;
+      break;
+    case WMTRenderCommandDXMTGeometryDraw:
+    case WMTRenderCommandDXMTGeometryDrawIndexed:
+    case WMTRenderCommandDXMTGeometryDrawIndirect:
+    case WMTRenderCommandDXMTGeometryDrawIndexedIndirect:
+      geometry++;
+      break;
+    case WMTRenderCommandDXMTTessellationMeshDraw:
+    case WMTRenderCommandDXMTTessellationMeshDrawIndexed:
+    case WMTRenderCommandDXMTTessellationMeshDrawIndirect:
+    case WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect:
+      tess++;
+      break;
+    default:
+      break;
+    }
+  }
+  if (n < (int)sizeof(buf))
+    n += snprintf(buf + n, sizeof(buf) - n, " draws=%u d%u i%u x%u g%u t%u m%u kv=%llu inst<=%u",
+                  direct + indexed + indirect + geometry + tess + mesh, direct, indexed, indirect, geometry, tess,
+                  mesh, (unsigned long long)(vertices / 1000), max_instances);
+  if (n < (int)sizeof(buf) && (data->use_geometry || data->use_tessellation || data->gs_arg_marshal_tasks.size() ||
+                               data->ts_arg_marshal_tasks.size()))
+    snprintf(buf + n, sizeof(buf) - n, " emu%s%s", data->use_geometry ? "-gs" : "", data->use_tessellation ? "-ts" : "");
+  return buf;
+}
+
+std::string
+computeLabel(ComputeEncoderData *data) {
+  unsigned dispatches = 0, total = 0;
+  countCommands(&data->cmd_head, WMTComputeCommandDispatch, WMTComputeCommandDispatchIndirect, dispatches, total);
+  for (auto cmd = reinterpret_cast<const wmtcmd_base *>(&data->cmd_head); cmd;
+       cmd = reinterpret_cast<const wmtcmd_base *>(const_cast<WMTMemoryPointer &>(cmd->next).get()))
+    if (cmd->type == WMTComputeCommandDispatchThreads)
+      dispatches++;
+  return "C dispatches=" + std::to_string(dispatches);
+}
+
+} // namespace
+
+// Uncompressed attachment-work proxy only, not measured DRAM traffic. Combined
+// depth/stencil views are recorded once by the caller. No native property query.
+static void auditAttachment(TBDRAuditStats &a,const char *role,TextureViewRef view,WMTLoadAction load,
+    WMTStoreAction store,TextureViewRef resolved,uint32_t width,uint32_t height,uint32_t layers,
+    uint64_t seq,uint64_t frame,uint64_t encoder){
+  if(!a.active || !view)return;
+  auto texture=view->allocation->descriptor;auto format=texture->pixelFormat(view->key);
+  width=std::min(width?width:texture->width(view->key),texture->width(view->key));
+  height=std::min(height?height:texture->height(view->key),texture->height(view->key));
+  layers=std::max(layers,1u);auto samples=texture->sampleCount();auto bytes=MTLGetTexelSize(format);
+  // Nominal packed D3D depth/stencil payload; not Metal physical allocation size.
+  if(format==WMTPixelFormatDepth32Float_Stencil8)bytes=8;
+  uint64_t footprint=uint64_t(width)*height*layers*samples*bytes;
+  if(!bytes)++a.unknown_formats;
+  if(load==WMTLoadActionLoad)a.load_proxy+=footprint;
+  if(store==WMTStoreActionStore || store==WMTStoreActionStoreAndMultisampleResolve)a.store_proxy+=footprint;
+  if(resolved)a.resolve_proxy+=uint64_t(width)*height*layers*bytes;
+  auto usage=view->allocation->usage;
+  if(usage&WMTTextureUsageShaderWrite)a.shaderwrite_proxy+=footprint;
+  if(usage&WMTTextureUsagePixelFormatView)a.pfv_proxy+=footprint;
+  if(tbdrAuditDetailRow())tbdrAuditLog("attachment seq=%llu frame=%llu encoder=%llu role=%s resource=%p allocation=%p native=%llx view=%llx width=%u height=%u layers=%u samples=%u format=%u usage=%u private=%u managed=%u load=%u store=%u resolve=%llx footprint=%llu",
+      (unsigned long long)seq,(unsigned long long)frame,(unsigned long long)encoder,role,texture,view->allocation,
+      (unsigned long long)view.texture().handle,(unsigned long long)uint64_t(view->key),width,height,layers,samples,unsigned(format),unsigned(usage),
+      unsigned(view->allocation->flags().test(TextureAllocationFlag::GpuPrivate)),unsigned(view->allocation->flags().test(TextureAllocationFlag::GpuManaged)),
+      unsigned(load),unsigned(store),(unsigned long long)resolved.texture().handle,(unsigned long long)footprint);
+}
+
 QueryReadbacks
 ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
   assert(!encoder_current);
@@ -879,6 +1360,11 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     assert(encoder_index == encoder_count);
   }
 
+  if(tbdr_audit.active)for(unsigned i=0;i<encoder_count;++i){
+    tbdr_audit.render_before+=encoders[i]->type==EncoderType::Render;
+    tbdr_audit.clear_before+=encoders[i]->type==EncoderType::Clear;
+    tbdr_audit.resolve_before+=encoders[i]->type==EncoderType::Resolve;
+  }
   if (encoder_count > 1) {
     unsigned j, i;
     for (j = encoder_count - 2; j != ~0u; j--) {
@@ -894,6 +1380,21 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
   }
 
+  if(tbdr_audit.active)for(unsigned i=0;i<encoder_count;++i){
+    switch(encoders[i]->type){
+    case EncoderType::Render:++tbdr_audit.render_after;break;
+    case EncoderType::Clear:++tbdr_audit.clear_after;break;
+    case EncoderType::Resolve:++tbdr_audit.resolve_after;break;
+    case EncoderType::Compute:++tbdr_audit.compute;break;
+    case EncoderType::Blit:++tbdr_audit.blit;break;
+    case EncoderType::TemporalUpscale:++tbdr_audit.temporal;break;
+    case EncoderType::Present:++tbdr_audit.present;break;
+    case EncoderType::SignalEvent:++tbdr_audit.signals;break;
+    case EncoderType::WaitForEvent:++tbdr_audit.waits;break;
+    case EncoderType::SampleTimestamp:++tbdr_audit.timestamps;break;
+    default:break;
+    }
+  }
   QueryReadbacks readbacks{};
 
   if (auto count = vro_state_.reset()) {
@@ -912,6 +1413,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       auto data = static_cast<RenderEncoderData *>(current);
       WMTRenderPassInfo render_pass_info;
       WMT::InitializeRenderPassInfo(render_pass_info);
+      render_pass_info.rasterization_rate_map = data->rasterization_rate_map.handle;
       {
         for (unsigned i = 0; i < std::size(render_pass_info.colors); i++) {
           auto &color_data = data->colors[i];
@@ -962,17 +1464,85 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         render_pass_info.visibility_buffer = readbacks.visibility->visibility_result_heap;
       }
       auto gpu_buffer_ = data->allocated_argbuf;
+      if (sceneTraceEnabled()) {
+      sceneTrace("render encoder=%llu command_buffer=%llu width=%u height=%u layers=%u colors=%u samples=%u depth=%llx stencil=%llx map=%llx pso=%llx label=%s",
+          (unsigned long long)data->id, (unsigned long long)seqId, data->render_target_width, data->render_target_height,
+          unsigned(data->render_target_array_length), unsigned(data->render_target_count),
+          unsigned(data->tile_barrier_pso_key.raster_sample_count), (unsigned long long)render_pass_info.depth.texture,
+          (unsigned long long)render_pass_info.stencil.texture, (unsigned long long)render_pass_info.rasterization_rate_map,
+          (unsigned long long)data->last_pso.handle, renderLabel(data).c_str());
+      for (unsigned i=0;i<8;++i) if (data->colors[i].attachment)
+        sceneTrace("attachment encoder=%llu slot=%u native=%llx resolve=%llx format=%u level=%u slice=%u load=%u store=%u",
+            (unsigned long long)data->id, i, (unsigned long long)render_pass_info.colors[i].texture,
+            (unsigned long long)render_pass_info.colors[i].resolve_texture,
+            unsigned(data->tile_barrier_pso_key.color_formats[i]), unsigned(data->colors[i].level),
+            unsigned(data->colors[i].slice), unsigned(data->colors[i].load_action), unsigned(data->colors[i].store_action));
+      }
+      static const bool position_mode=env::getEnvVar("DXMT_RATE_MAP_POSITION")=="1";
+      const bool mapped_position=position_mode && rateMapLayoutPass(data);
+      if(position_mode && !mapped_position) render_pass_info.rasterization_rate_map=0;
+      if(tbdr_audit.active){
+        tbdr_audit.mapped_render+=render_pass_info.rasterization_rate_map!=0;
+        for(unsigned i=0;i<data->render_target_count;++i){auto &v=data->colors[i];
+          auditAttachment(tbdr_audit,"color",v.attachment,v.load_action,v.store_action,v.resolve_attachment,
+            data->render_target_width,data->render_target_height,data->render_target_array_length,seqId,currentFrameId(),data->id);
+        }
+        auto &d=data->depth;auto &st=data->stencil;
+        if(d.attachment && d.attachment==st.attachment){
+          auto load=(d.load_action==WMTLoadActionLoad || st.load_action==WMTLoadActionLoad)?WMTLoadActionLoad:d.load_action;
+          auto store=(d.store_action==WMTStoreActionStore || st.store_action==WMTStoreActionStore)?WMTStoreActionStore:WMTStoreActionDontCare;
+          auditAttachment(tbdr_audit,"depth_stencil",d.attachment,load,store,{},data->render_target_width,data->render_target_height,data->render_target_array_length,seqId,currentFrameId(),data->id);
+        }else{
+          auditAttachment(tbdr_audit,"depth",d.attachment,d.load_action,d.store_action,{},data->render_target_width,data->render_target_height,data->render_target_array_length,seqId,currentFrameId(),data->id);
+          auditAttachment(tbdr_audit,"stencil",st.attachment,st.load_action,st.store_action,{},data->render_target_width,data->render_target_height,data->render_target_array_length,seqId,currentFrameId(),data->id);
+        }
+        if(tbdrAuditDetailRow())tbdrAuditLog("render seq=%llu frame=%llu encoder=%llu label=%s",(unsigned long long)seqId,(unsigned long long)currentFrameId(),(unsigned long long)data->id,renderLabel(data).c_str());
+      }
+      // Whole-pass selection is conservative: one mapped read keeps every translated
+      // shader in the pass. This also handles SRV changes after the first PSO bind.
+      if (!data->no_read_pipelines.empty()) {
+        for (auto cmd = reinterpret_cast<wmtcmd_base *>(&data->cmd_head); cmd;
+             cmd = reinterpret_cast<wmtcmd_base *>(cmd->next.get())) {
+          if (cmd->type != WMTRenderCommandSetPSO) continue;
+          auto set = reinterpret_cast<wmtcmd_render_setpso *>(cmd);
+          for (const auto &pair : data->no_read_pipelines) {
+            if (set->pso != pair.first.handle) continue;
+            if (!data->rate_map_read) {
+              set->pso = pair.second;
+              if (tbdr_audit.active) ++tbdr_audit.read_ordinary;
+            } else if (tbdr_audit.active) {
+              ++tbdr_audit.read_capable;
+            }
+            break;
+          }
+        }
+      }
+      if (tbdr_audit.active) {
+        const auto &s = data->resource_read_stats;
+        tbdr_audit.read_mask_draws += s.draws;
+        tbdr_audit.read_mask_kept += s.kept;
+        tbdr_audit.read_mask_pruned += s.pruned;
+        tbdr_audit.read_mask_mixed += s.mixed;
+        tbdr_audit.read_mask_fallback += s.fallback;
+      }
       auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
+      if (encoderLabelsEnabled())
+        encoder.setLabel(WMT::String::string(renderLabel(data).c_str(), WMTUTF8StringEncoding));
       data->fence_wait.forEach(
           data->fence_wait_vertex, // if a fence is waited pre-raster, no need to wait again at fragment
-          [&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStagePreRaster); },
-          [&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); }
+          [&](auto id) { if(tbdr_audit.active)++tbdr_audit.fence_waits; encoder.waitForFence(fence_pool_[id], WMTRenderStagePreRaster); },
+          [&](auto id) { if(tbdr_audit.active)++tbdr_audit.fence_waits; encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); }
       );
       encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_VERTEX_BUFFER);
       encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_CONSTANT_BUFFER);
       encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE);
       if (data->use_emulated_so)
         encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_STREAM_OUTPUT0);
+      // Cost breakdown only (valid at rate 1.0): bit 0 skips position translation, bit 1 read translation.
+      static const unsigned long warp_debug=std::strtoul(env::getEnvVar("DXMT_STAY_WARPED_DEBUG").c_str(),nullptr,10);
+      if(position_mode) encoder.setFragmentBuffer(mapped_position && !(warp_debug&1) ? WMT::Buffer(data->rate_map_positions) : WMT::Buffer(dummy_cbuffer_),0,SM50_BINDING_INDEX_RATE_MAP_POSITION);
+      if(position_mode) encoder.setFragmentBuffer(data->rate_map_read ? WMT::Buffer(data->rate_map_read) : WMT::Buffer(dummy_cbuffer_),0,SM50_BINDING_INDEX_RATE_MAP_READ);
+      if(position_mode) encoder.setFragmentBuffer(data->rate_map_read2 ? WMT::Buffer(data->rate_map_read2) : WMT::Buffer(dummy_cbuffer_),0,SM50_BINDING_INDEX_RATE_MAP_READ2);
       encoder.setFragmentBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_CONSTANT_BUFFER);
       encoder.setFragmentBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE);
       if (data->use_geometry || data->use_tessellation) {
@@ -1058,7 +1628,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::Compute: {
       auto data = static_cast<ComputeEncoderData *>(current);
       auto encoder = cmdbuf.computeCommandEncoder(true);
-      data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
+      if(data->base_foveation_forward) {
+        encoder.setLabel(WMT::String::string("BaseFoveationUnwarp",WMTUTF8StringEncoding));
+        if(sceneTraceEnabled()) sceneTrace("base_foveation_unwarp encoder=%llu",(unsigned long long)data->id);
+      } else if (encoderLabelsEnabled())
+        encoder.setLabel(WMT::String::string(computeLabel(data).c_str(), WMTUTF8StringEncoding));
+      data->fence_wait.forEach([&](auto id) { if(tbdr_audit.active)++tbdr_audit.fence_waits; encoder.waitForFence(fence_pool_[id]); });
       struct wmtcmd_compute_setbuffer setcmd;
       setcmd.type = WMTComputeCommandSetBuffer;
       setcmd.next.set(nullptr);
@@ -1068,6 +1643,15 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       encoder.encodeCommands((const wmtcmd_compute_nop *)&setcmd);
       setcmd.index = SM50_BINDING_INDEX_ARGUMENT_TABLE;
       encoder.encodeCommands((const wmtcmd_compute_nop *)&setcmd);
+      static const bool compute_read_mode=env::getEnvVar("DXMT_RATE_MAP_POSITION")=="1";
+      if(compute_read_mode) {
+        setcmd.buffer = data->rate_map_read ? WMT::Buffer(data->rate_map_read) : WMT::Buffer(dummy_cbuffer_);
+        setcmd.index = SM50_BINDING_INDEX_RATE_MAP_READ;
+        encoder.encodeCommands((const wmtcmd_compute_nop *)&setcmd);
+        setcmd.buffer = data->rate_map_read2 ? WMT::Buffer(data->rate_map_read2) : WMT::Buffer(dummy_cbuffer_);
+        setcmd.index = SM50_BINDING_INDEX_RATE_MAP_READ2;
+        encoder.encodeCommands((const wmtcmd_compute_nop *)&setcmd);
+      }
       encoder.encodeCommands(&data->cmd_head);
       data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id]); });
       encoder.endEncoding();
@@ -1077,7 +1661,13 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::Blit: {
       auto data = static_cast<BlitEncoderData *>(current);
       auto encoder = cmdbuf.blitCommandEncoder();
-      data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
+      data->fence_wait.forEach([&](auto id) { if(tbdr_audit.active)++tbdr_audit.fence_waits; encoder.waitForFence(fence_pool_[id]); });
+      if(tbdr_audit.active)for(auto cmd=reinterpret_cast<const wmtcmd_base *>(&data->cmd_head);cmd;
+          cmd=reinterpret_cast<const wmtcmd_base *>(const_cast<WMTMemoryPointer &>(cmd->next).get())){
+        ++tbdr_audit.blit_ops;
+        tbdr_audit.texture_copies+=cmd->type==WMTBlitCommandCopyFromTextureToTexture || cmd->type==WMTBlitCommandCopyTexture;
+        tbdr_audit.buffer_copies+=cmd->type==WMTBlitCommandCopyFromBufferToBuffer || cmd->type==WMTBlitCommandCopyFromBufferToTexture || cmd->type==WMTBlitCommandCopyFromTextureToBuffer;
+      }
       encoder.encodeCommands(&data->cmd_head);
       data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id]); });
       encoder.endEncoding();
@@ -1090,7 +1680,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       auto drawable = data->presenter->encodeCommands(
           cmdbuf, data->backbuffer, data->metadata,
           [&](WMT::RenderCommandEncoder encoder) {
-            data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
+            data->fence_wait.forEach([&](auto id) { if(tbdr_audit.active)++tbdr_audit.fence_waits; encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
           },
           [&](WMT::RenderCommandEncoder encoder) {
             data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
@@ -1131,10 +1721,20 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           info.colors[0].load_action = WMTLoadActionClear;
           info.colors[0].store_action = WMTStoreActionStore;
         }
+        auditAttachment(tbdr_audit,data->clear_dsv?"clear_depth_stencil":"clear_color",data->attachment,WMTLoadActionClear,WMTStoreActionStore,{},data->width,data->height,data->array_length,seqId,currentFrameId(),data->id);
         info.render_target_array_length = data->array_length;
         auto encoder = cmdbuf.renderCommandEncoder(info);
-        encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
-        data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
+        if (encoderLabelsEnabled()) {
+          auto tex = data->attachment.texture();
+          char label[96];
+          snprintf(label, sizeof(label), "ClearPass %s %llux%llux%u fmt=%u", data->clear_dsv ? "depth" : "color",
+                   (unsigned long long)tex.width(), (unsigned long long)tex.height(), data->array_length,
+                   (unsigned)tex.pixelFormat());
+          encoder.setLabel(WMT::String::string(label, WMTUTF8StringEncoding));
+        } else {
+          encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
+        }
+        data->fence_wait.forEach([&](auto id) { if(tbdr_audit.active)++tbdr_audit.fence_waits; encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
         data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
         encoder.endEncoding();
       }
@@ -1150,10 +1750,11 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         info.colors[0].load_action = WMTLoadActionLoad;
         info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
         info.colors[0].resolve_texture = data->dst.texture();
+        auditAttachment(tbdr_audit,"resolve_source",data->src,WMTLoadActionLoad,WMTStoreActionStoreAndMultisampleResolve,data->dst,0,0,1,seqId,currentFrameId(),data->id);
 
         auto encoder = cmdbuf.renderCommandEncoder(info);
         encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
-        data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
+        data->fence_wait.forEach([&](auto id) { if(tbdr_audit.active)++tbdr_audit.fence_waits; encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
         data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
         encoder.endEncoding();
       }
@@ -1223,6 +1824,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         FIXME: Not an elegant implementation, should get rid of it when fence-based synchronization is done
         */
         barrierOnQueue(cmdbuf);
+        /**
+        The barrier only orders this command buffer. Work in earlier command buffers can still be running, and the
+        sampling blit touches none of its resources, so also wait for the previous command buffer's end signal.
+        */
+        if (last_flushed_event_seq_id_)
+          cmdbuf.encodeWaitForEvent(queue_.event, last_flushed_event_seq_id_);
 
         WMTSampleBufferAttachmentInfo sample_buffer_info{};
         sample_buffer_info.sample_buffer = readback->sampleBuffer();
@@ -1262,6 +1869,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   encoder_count_ = 0;
 
   cmdbuf.encodeSignalEvent(queue_.event, event_seq_id);
+  last_flushed_event_seq_id_ = event_seq_id;
 
   for (size_t i = cpu_buffer_chunks_.size() - 1; i > current_buffer_chunk_; i--) {
     if (++cpu_buffer_chunks_[i].underused_times > kEncodingContextCPUHeapLifetime) {
@@ -1379,9 +1987,10 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
     auto r1 = reinterpret_cast<RenderEncoderData *>(latter);
     auto r0 = reinterpret_cast<RenderEncoderData *>(former);
 
-    if (isEncoderSignatureMatched(r0, r1) &&
-        // can't merge if latter's vertex wait for former's fragment
-        !r1->fence_wait_vertex.intersectedWith(r0->fence_update)) {
+    bool signature=isEncoderSignatureMatched(r0,r1);
+    bool dependency=signature && r1->fence_wait_vertex.intersectedWith(r0->fence_update);
+    if(tbdr_audit.active && dependency)++tbdr_audit.merge_dependency;
+    if(signature && !dependency) {
       for (unsigned i = 0; i < r0->render_target_count; i++) {
         auto &a0 = r0->colors[i];
         auto &a1 = r1->colors[i];
@@ -1402,6 +2011,13 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         r0->cmd_head.next.set(nullptr);
         r0->cmd_tail = (wmtcmd_base *)&r0->cmd_head;
       }
+      r1->resource_read_stats.draws += r0->resource_read_stats.draws;
+      r1->resource_read_stats.kept += r0->resource_read_stats.kept;
+      r1->resource_read_stats.pruned += r0->resource_read_stats.pruned;
+      r1->resource_read_stats.mixed += r0->resource_read_stats.mixed;
+      r1->resource_read_stats.fallback += r0->resource_read_stats.fallback;
+      r1->no_read_pipelines.insert(r1->no_read_pipelines.end(),
+                                  r0->no_read_pipelines.begin(), r0->no_read_pipelines.end());
       r1->use_tessellation = r0->use_tessellation || r1->use_tessellation;
       r1->use_geometry = r0->use_geometry || r1->use_geometry;
       r1->use_emulated_so = r0->use_emulated_so || r1->use_emulated_so;
@@ -1471,61 +2087,67 @@ ArgumentEncodingContext::hasDataDependency(EncoderData *latter, EncoderData *for
 
 bool
 ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, RenderEncoderData *r1) {
+  auto reject=[&](uint64_t &reason){if(tbdr_audit.active)++reason;return false;};
+  // Different maps change physical pixel layout and must never merge.
+  if (r0->rasterization_rate_map.handle != r1->rasterization_rate_map.handle)
+    return reject(tbdr_audit.merge_map);
+  if(r0->rate_map_positions.handle!=r1->rate_map_positions.handle) return reject(tbdr_audit.merge_map);
+  if(r0->rate_map_read.handle!=r1->rate_map_read.handle||r0->rate_map_read2.handle!=r1->rate_map_read2.handle) return reject(tbdr_audit.merge_map);
   // FIXME: it can be different?
   if (r0->render_target_count != r1->render_target_count)
-    return false;
+    return reject(tbdr_audit.merge_layout);
   if (r0->dsv_planar_flags != r1->dsv_planar_flags)
-    return false;
+    return reject(tbdr_audit.merge_layout);
   if (r0->dsv_readonly_flags != r1->dsv_readonly_flags)
-    return false;
+    return reject(tbdr_audit.merge_layout);
   if (r0->render_target_array_length != r1->render_target_array_length)
-    return false;
+    return reject(tbdr_audit.merge_layout);
   /**
   In case two encoder has different argument buffer
   It can be further optimized by inserting extra setBuffer() calls
   but let's just simplify it, as it's a rather rare case.
   */
   if (r0->allocated_argbuf != r1->allocated_argbuf)
-    return false;
+    return reject(tbdr_audit.merge_argbuf);
   if (r0->dsv_planar_flags & 1) {
     if (r0->depth.attachment != r1->depth.attachment)
-      return false;
+      return reject(tbdr_audit.merge_attachment);
     if (r0->dsv_readonly_flags & 1) {
       if (r1->depth.load_action == WMTLoadActionClear)
-        return false;
+        return reject(tbdr_audit.merge_action);
     } else {
       if (r0->depth.store_action != WMTStoreActionStore)
-        return false;
+        return reject(tbdr_audit.merge_action);
       if (r1->depth.load_action != WMTLoadActionLoad)
-        return false;
+        return reject(tbdr_audit.merge_action);
     }
   }
   if (r0->dsv_planar_flags & 2) {
     if (r0->stencil.attachment != r1->stencil.attachment)
-      return false;
+      return reject(tbdr_audit.merge_attachment);
     if (r0->dsv_readonly_flags & 2) {
       if (r1->stencil.load_action == WMTLoadActionClear)
-        return false;
+        return reject(tbdr_audit.merge_action);
     } else {
       if (r0->stencil.store_action != WMTStoreActionStore)
-        return false;
+        return reject(tbdr_audit.merge_action);
       if (r1->stencil.load_action != WMTLoadActionLoad)
-        return false;
+        return reject(tbdr_audit.merge_action);
     }
   }
   for (unsigned i = 0; i < r0->render_target_count; i++) {
     auto &a0 = r0->colors[i];
     auto &a1 = r1->colors[i];
     if (a0.attachment != a1.attachment)
-      return false;
+      return reject(tbdr_audit.merge_attachment);
     if (a0.depth_plane != a1.depth_plane)
-      return false;
+      return reject(tbdr_audit.merge_layout);
     if (!a0.attachment)
       continue;
     if (a0.store_action != WMTStoreActionStore)
-      return false;
+      return reject(tbdr_audit.merge_action);
     if (a1.load_action != WMTLoadActionLoad)
-      return false;
+      return reject(tbdr_audit.merge_action);
   }
   return true;
 }
@@ -1580,6 +2202,10 @@ ArgumentEncodingContext::isResolveSignatureMatched(RenderEncoderData *render, Re
     auto &descriptor_src = resolve->src->allocation->descriptor;
     auto &descriptor_dst = resolve->dst->allocation->descriptor;
     auto color_format = descriptor_src->pixelFormat(color.attachment->key);
+    // never create a reinterpreting view of a texture still waiting for PixelFormatView usage
+    if (descriptor_src->needsPixelFormatViewUpgrade(color_format) ||
+        descriptor_dst->needsPixelFormatViewUpgrade(color_format))
+      continue;
     auto view_src_in_color_format = descriptor_src->checkViewUseFormat(resolve->src->key, color_format);
     if (color.attachment->key == view_src_in_color_format) {
       auto view_dst_in_color_format = descriptor_dst->checkViewUseFormat(resolve->dst->key, color_format);

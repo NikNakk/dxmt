@@ -62,6 +62,13 @@ CommandQueue::CommandQueue(WMT::Device device) :
   };
   event = device.newSharedEvent();
 
+  std::string count = env::getEnvVar("DXMT_CAPTURE_FRAME_COUNT");
+  if (!count.empty()) {
+    try {
+      capture_state.setFramesPerCapture(std::stoull(count));
+    } catch (const std::invalid_argument &) {
+    }
+  }
   std::string env = env::getEnvVar("DXMT_CAPTURE_FRAME");
 
   if (!env.empty()) {
@@ -105,7 +112,10 @@ CommandQueue::CommitCurrentChunk() {
   ready_for_encode.notify_one();
 
   auto t0 = clock::now();
-  chunk_ongoing.wait(kCommandChunkCount - 1, std::memory_order_acquire);
+  {
+    OwnershipWaitDiagnostics::Scope timing(ownership_diagnostics.get(), OwnershipWaitDiagnostics::ChunkCapacity);
+    chunk_ongoing.wait(kCommandChunkCount - 1, std::memory_order_acquire);
+  }
   chunk_ongoing.fetch_add(1, std::memory_order_relaxed);
   auto t1 = clock::now();
   statistics.commit_interval += (t1 - t0);
@@ -164,6 +174,68 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
   ready_for_commit.notify_one();
 }
 
+void
+RequestPixelFormatViewUpgrade(CommandQueue *queue, Texture *texture) {
+  queue->requestPixelFormatViewUpgrade(texture);
+}
+
+void
+ApplyPixelFormatViewUpgrades(CommandQueue *queue, ArgumentEncodingContext &enc) {
+  queue->applyPixelFormatViewUpgrades(enc);
+}
+
+void
+CommandQueue::applyPixelFormatViewUpgrades(ArgumentEncodingContext &enc) {
+  std::vector<Rc<Texture>> pending;
+  {
+    std::lock_guard<dxmt::mutex> lock(pfv_upgrade_mutex_);
+    if (pfv_upgrade_pending_.empty())
+      return;
+    pending.swap(pfv_upgrade_pending_);
+  }
+  for (auto &texture : pending) {
+    if (!texture->addPixelFormatViewUsage())
+      continue;
+    if(tbdrAuditDetailRow())tbdrAuditLog("pfv_upgrade resource=%p width=%u height=%u samples=%u format=%u",texture.ptr(),texture->width(),texture->height(),texture->sampleCount(),unsigned(texture->pixelFormat()));
+    auto old = texture->current();
+    auto flags = old->flags();
+    // the copy writes it, so it must be tracked like any other write
+    flags.clr(TextureAllocationFlag::GpuReadonly);
+    auto fresh = texture->allocate(flags);
+    unsigned levels = texture->miplevelCount();
+    unsigned slices = texture->textureType() == WMTTextureType3D ? 1 : texture->arrayLength();
+    enc.startBlitPass();
+    std::vector<WMT::Texture> sources;
+    sources.reserve(levels * slices);
+    for (unsigned slice = 0; slice < slices; slice++)
+      for (unsigned level = 0; level < levels; level++)
+        sources.push_back(enc.access(texture, level, slice, ResourceAccess::Read));
+    auto _ = texture->rename(std::move(fresh));
+    for (unsigned slice = 0; slice < slices; slice++) {
+      for (unsigned level = 0; level < levels; level++) {
+        auto dst = enc.access(texture, level, slice, ResourceAccess::Write);
+        auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
+        cmd.type = WMTBlitCommandCopyFromTextureToTexture;
+        cmd.src = sources[slice * levels + level];
+        cmd.src_slice = slice;
+        cmd.src_level = level;
+        cmd.src_origin = {0, 0, 0};
+        cmd.src_size = {
+            std::max(texture->width() >> level, 1u), std::max(texture->height() >> level, 1u),
+            std::max(texture->depth() >> level, 1u)
+        };
+        cmd.dst = dst;
+        cmd.dst_slice = slice;
+        cmd.dst_level = level;
+        cmd.dst_origin = {0, 0, 0};
+      }
+    }
+    enc.endPass();
+    WARN("PixelFormatView added on demand: ", texture->width(), "x", texture->height(), " samples=",
+         texture->sampleCount(), " format=", (uint32_t)texture->pixelFormat());
+  }
+}
+
 uint32_t
 CommandQueue::EncodingThread() {
 #if ASYNC_ENCODING
@@ -204,6 +276,17 @@ CommandQueue::WaitForFinishThread() {
       for (auto &log : logs.elements()) {
         ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
       }
+    }
+
+    if(chunk.audit.active){
+      auto &a=chunk.audit;
+      tbdrAuditLog("cb queue=%p seq=%llu frame=%llu gpu_start_ns=%llu gpu_end_ns=%llu status=%u init_wait=%u render_before=%llu render_after=%llu clear_before=%llu clear_after=%llu resolve_before=%llu resolve_after=%llu compute=%llu blit=%llu temporal=%llu present=%llu mapped_render=%llu read_ordinary=%llu read_capable=%llu read_mask_draws=%llu read_mask_kept=%llu read_mask_pruned=%llu read_mask_mixed=%llu read_mask_fallback=%llu signals=%llu waits=%llu timestamps=%llu fence_waits=%llu load_proxy=%llu store_proxy=%llu resolve_proxy=%llu shaderwrite_proxy=%llu pfv_proxy=%llu unknown_formats=%llu reject_map=%llu reject_layout=%llu reject_argbuf=%llu reject_attachment=%llu reject_action=%llu reject_dependency=%llu blit_ops=%llu texture_copies=%llu buffer_copies=%llu prepare_ms=%.6f encode_ms=%.6f",
+        this,(unsigned long long)chunk.chunk_id,(unsigned long long)chunk.frame_,
+        (unsigned long long)chunk.attached_cmdbuf.gpuStartTime(),(unsigned long long)chunk.attached_cmdbuf.gpuEndTime(),
+        unsigned(chunk.attached_cmdbuf.status()),unsigned(chunk.resource_initializer_event_id!=0),
+        a.render_before,a.render_after,a.clear_before,a.clear_after,a.resolve_before,a.resolve_after,a.compute,a.blit,a.temporal,a.present,a.mapped_render,a.read_ordinary,a.read_capable,a.read_mask_draws,a.read_mask_kept,a.read_mask_pruned,a.read_mask_mixed,a.read_mask_fallback,
+        a.signals,a.waits,a.timestamps,a.fence_waits,a.load_proxy,a.store_proxy,a.resolve_proxy,a.shaderwrite_proxy,a.pfv_proxy,a.unknown_formats,
+        a.merge_map,a.merge_layout,a.merge_argbuf,a.merge_attachment,a.merge_action,a.merge_dependency,a.blit_ops,a.texture_copies,a.buffer_copies,a.prepare_ms,a.encode_ms);
     }
 
     if (chunk.signal_frame_latency_fence_ != ~0ull)

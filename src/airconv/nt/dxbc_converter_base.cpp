@@ -48,6 +48,11 @@ Converter::LoadOperandIndex(const IndexByTempComponent &SrcOpIndex) {
 }
 
 llvm::Value *
+Converter::LoadOperandIndex(const IndexByControlPointId &SrcOpIndex) {
+  return ir.CreateAdd(res.thread_id_in_patch, ir.getInt32(SrcOpIndex.offset));
+}
+
+llvm::Value *
 Converter::LoadOperandIndex(const IndexByIndexableTempComponent &SrcOpIndex) {
   auto Comp = SrcOpIndex.component;
   SrcOperandIndexableTemp RelReg{
@@ -226,6 +231,7 @@ Converter::LoadOperand(const SrcOperandAttribute &SrcOp, mask_t Mask) {
   switch (SrcOp.attribute) {
   case InputAttribute::VertexId:
   case InputAttribute::InstanceId:
+  case InputAttribute::SampleIndex:
     assert(0 && "never reached: should be handled separately");
     break;
   case InputAttribute::ThreadId: {
@@ -336,7 +342,7 @@ Converter::LoadOperand(const SrcOperandInputICP &SrcOp, mask_t Mask) {
   auto TyHandle = GetArrayType(Handle);
 
   auto CPId = LoadOperandIndex(SrcOp.cpid);
-  auto RegId = ir.getInt32(SrcOp.regid);
+  auto RegId = LoadOperandIndex(SrcOp.regid);
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
     auto TyInt = air.getIntTy();
@@ -377,7 +383,7 @@ Converter::LoadOperand(const SrcOperandInputOCP &SrcOp, mask_t Mask) {
   auto TyHandle = GetArrayType(Handle);
 
   auto CPId = LoadOperandIndex(SrcOp.cpid);
-  auto RegId = ir.getInt32(SrcOp.regid);
+  auto RegId = LoadOperandIndex(SrcOp.regid);
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
     auto TyInt = air.getIntTy();
@@ -432,9 +438,12 @@ Converter::LoadTexture(const SrcOperandResource &SrcOp) {
   texture.memory_access = descriptor->MemoryAccess;
   texture.sample_type = descriptor->SampleType;
 
+  int mode = -1;
+  if (ctx.rate_map_read_specialized && descriptor->SM50Slot < 128)
+    mode = (ctx.rate_map_read_slots[descriptor->SM50Slot / 32] >> (descriptor->SM50Slot % 32)) & 1;
   return llvm::Optional<TextureResourceHandle>(
       {texture, descriptor->ResourceKindLogical, descriptor->ResourceHandle, descriptor->Metadata, SrcOp.read_swizzle,
-       descriptor->GlobalCoherent && SupportsMemoryCoherency()}
+       descriptor->GlobalCoherent && SupportsMemoryCoherency(), mode}
   );
 }
 
@@ -678,6 +687,8 @@ Converter::StoreOperandHull(const DstOperandIndexableOutput &DstOp, llvm::Value 
 
 void
 Converter::StoreOperand(const DstOperandTemp &DstOp, llvm::Value *Value) {
+  if (DstOp.regid == pixel_coord_temp && (DstOp._.mask & 3))
+    pixel_coord_temp = ~0u;
   auto ValueInt = ZExtAndBitcastToInt32(Value);
 
   auto Handle = res.temp.ptr_int4;
@@ -1118,6 +1129,15 @@ Converter::operator()(const InstConvert &convert) {
   }
 
   StoreOperand(convert.dst, Value);
+
+  // Remember a temp that now holds int(SV_Position.xy) (translated position, truncated).
+  if (convert.op == ConversionOp::FloatToSigned || convert.op == ConversionOp::FloatToUnsigned) {
+    auto Dst = std::get_if<DstOperandTemp>(&convert.dst);
+    auto Src = std::get_if<SrcOperandInput>(&convert.src);
+    if (Dst && Src && res.rate_map_raw_position && Src->regid == res.rate_map_position_reg && Dst->phase == ~0u &&
+        (Dst->_.mask & 3) == 3 && Src->_.swizzle.x == 0 && Src->_.swizzle.y == 1 && !Src->_.abs && !Src->_.neg)
+      pixel_coord_temp = Dst->regid;
+  }
 }
 
 void
@@ -1412,6 +1432,30 @@ Converter::operator()(const InstLoad &load) {
   if (!Offset->isNullValue())
     Address = ir.CreateAdd(Address, Offset);
 
+  switch (Tex->Logical) {
+  case Texture::texture2d:
+  case Texture::depth2d:
+  case Texture::texture2d_ms:
+  case Texture::depth_2d_ms:
+  {
+    // int(SV_Position.xy) used directly as the address: the usual fullscreen pattern.
+    auto Temp = std::get_if<SrcOperandTemp>(&load.src_address);
+    const bool OwnPixel = Temp && Temp->regid == pixel_coord_temp && Temp->phase == ~0u && Temp->_.swizzle.x == 0 &&
+                          Temp->_.swizzle.y == 1 && !Temp->_.abs && !Temp->_.neg && Offset->isNullValue();
+    Address = RateMapTexel(Address, Tex->Metadata, OwnPixel, Tex->RateMapMode);
+    break;
+  }
+  case Texture::texture2d_array:
+  case Texture::depth2d_array:
+  case Texture::texture2d_ms_array:
+  case Texture::depth_2d_ms_array:
+    // Two-layer eye targets share one map (Unity's MSAA resolve loads these).
+    Address = RateMapTexel(Address, Tex->Metadata, false, Tex->RateMapMode);
+    break;
+  default:
+    break;
+  }
+
   if (OOB)
     Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
 
@@ -1521,6 +1565,139 @@ Converter::operator()(const InstStoreUAVTyped &store) {
 }
 
 llvm::Value *
+Converter::RateMapMapped(llvm::Value *Metadata) {
+  if (ctx.rate_map_read_argument == ~0u)
+    return nullptr;
+  return ir.CreateICmpSLT(Metadata, llvm::ConstantInt::get(Metadata->getType(), 0));
+}
+
+// The tables a mapped texture is read through: the pass's first read layout, or with
+// the third metadata bit its second (a target rendered under an earlier map, such as a
+// temporal history while gaze foveation moves the map).
+llvm::Value *
+Converter::RateMapTable(llvm::Value *Metadata) {
+  auto First = ctx.function->getArg(ctx.rate_map_read_argument);
+  if (ctx.rate_map_read2_argument == ~0u)
+    return First;
+  auto Second = ir.CreateICmpNE(ir.CreateAnd(Metadata, llvm::ConstantInt::get(Metadata->getType(), 1ull << 61)),
+                                llvm::ConstantInt::get(Metadata->getType(), 0));
+  return ir.CreateSelect(Second, ctx.function->getArg(ctx.rate_map_read2_argument), First);
+}
+
+// Logical pixel coordinates (or normalized coordinates) to the map's physical
+// layout. Buffer: physical w/h, logical w/h, inverse tables, then per-axis
+// physical positions of each logical pixel boundary. Only emitted inside the
+// mapped branch, so the dummy binding of an ordinary pass is never indexed.
+llvm::Value *
+Converter::RateMapPhysical(llvm::Value *Logical, bool Normalized, llvm::Value *Table) {
+  auto FloatTy = air.getFloatTy();
+  auto IntTy = air.getIntTy();
+  auto Load = [&](llvm::Value *Index) { return ir.CreateLoad(FloatTy, ir.CreateGEP(FloatTy, Table, Index)); };
+  auto Const = [&](float Value) { return llvm::ConstantFP::get(FloatTy, Value); };
+  auto Clamp = [&](llvm::Value *Value, llvm::Value *Low, llvm::Value *High) {
+    Value = ir.CreateSelect(ir.CreateFCmpOGT(Value, Low), Value, Low);
+    return ir.CreateSelect(ir.CreateFCmpOLT(Value, High), Value, High);
+  };
+  llvm::Value *Size[4];
+  for (unsigned i = 0; i < 4; i++)
+    Size[i] = Load(ir.getInt32(i));
+  llvm::Value *Base =
+      ir.CreateAdd(ir.getInt32(4), ir.CreateAdd(ir.CreateFPToUI(Size[0], IntTy), ir.CreateFPToUI(Size[1], IntTy)));
+  llvm::Value *Result = Logical;
+  for (unsigned Axis = 0; Axis < 2; Axis++) {
+    auto PhysicalSize = Size[Axis], LogicalSize = Size[2 + Axis];
+    llvm::Value *Position = ir.CreateExtractElement(Logical, Axis);
+    if (Normalized)
+      Position = ir.CreateFMul(Position, LogicalSize);
+    Position = Clamp(Position, Const(0), LogicalSize);
+    auto Cell = ir.CreateFPToUI(Clamp(Position, Const(0), ir.CreateFSub(LogicalSize, Const(1))), IntTy);
+    auto Fraction = ir.CreateFSub(Position, ir.CreateUIToFP(Cell, FloatTy));
+    auto Index = ir.CreateAdd(Base, Cell);
+    auto Low = Load(Index), High = Load(ir.CreateAdd(Index, ir.getInt32(1)));
+    llvm::Value *Physical = ir.CreateFAdd(Low, ir.CreateFMul(ir.CreateFSub(High, Low), Fraction));
+    // Stay inside the active physical region; the rest of the allocation is unused.
+    Physical = Clamp(Physical, Const(0.5f), ir.CreateFSub(PhysicalSize, Const(0.5f)));
+    if (Normalized) // mapped targets keep their logical-size allocation
+      Physical = ir.CreateFDiv(Physical, LogicalSize);
+    Result = ir.CreateInsertElement(Result, Physical, Axis);
+    Base = ir.CreateAdd(Base, ir.CreateAdd(ir.CreateFPToUI(LogicalSize, IntTy), ir.getInt32(1)));
+  }
+  return Result;
+}
+
+// Integer loads use a per-pixel table: one read per axis, no interpolation.
+llvm::Value *
+Converter::RateMapTexelTable(llvm::Value *Address, llvm::Value *Table) {
+  auto FloatTy = air.getFloatTy();
+  auto IntTy = air.getIntTy();
+  auto Load = [&](llvm::Value *Index) { return ir.CreateLoad(FloatTy, ir.CreateGEP(FloatTy, Table, Index)); };
+  llvm::Value *Size[4];
+  for (unsigned i = 0; i < 4; i++)
+    Size[i] = ir.CreateFPToUI(Load(ir.getInt32(i)), IntTy);
+  // header, inverse tables, forward tables (logical + 1 each), then texel tables
+  llvm::Value *Base = ir.CreateAdd(
+      ir.CreateAdd(ir.getInt32(6), ir.CreateAdd(Size[0], Size[1])), ir.CreateAdd(Size[2], Size[3])
+  );
+  llvm::Value *Result = Address;
+  for (unsigned Axis = 0; Axis < 2; Axis++) {
+    llvm::Value *Pixel = ir.CreateExtractElement(Address, Axis);
+    auto Last = ir.CreateSub(Size[2 + Axis], ir.getInt32(1));
+    Pixel = ir.CreateSelect(ir.CreateICmpSLT(Pixel, ir.getInt32(0)), ir.getInt32(0), Pixel);
+    Pixel = ir.CreateSelect(ir.CreateICmpSGT(Pixel, Last), Last, Pixel);
+    Result = ir.CreateInsertElement(Result, ir.CreateFPToUI(Load(ir.CreateAdd(Base, Pixel)), IntTy), Axis);
+    Base = ir.CreateAdd(Base, Size[2 + Axis]);
+  }
+  return Result;
+}
+
+// A real branch: reads of ordinary textures pay one test of metadata they
+// already loaded. Block terminators are emitted at the builder's final
+// position, so splitting the current block here is safe.
+// OwnPixel: the address is int(SV_Position.xy). When the texture shares the
+// pass's map (second metadata bit), the untranslated position already is the
+// physical texel, so neither table is consulted.
+llvm::Value *
+Converter::RateMapBranch(llvm::Value *Original, llvm::Value *Metadata, bool Normalized, bool OwnPixel, int Mode) {
+  if (ctx.rate_map_read_argument == ~0u) return Original;
+  if (Mode == 0) { ++res.rate_map_pruned_ops; return Original; }
+  if (Mode == 1) ++res.rate_map_forced_ops;
+  auto Mapped = Mode == 1 ? ir.getTrue() : RateMapMapped(Metadata);
+  if (!Mapped)
+    return Original;
+  if (OwnPixel && res.rate_map_raw_position) {
+    auto Same = ir.CreateICmpNE(ir.CreateAnd(Metadata, llvm::ConstantInt::get(Metadata->getType(), 1ull << 62)),
+                                llvm::ConstantInt::get(Metadata->getType(), 0));
+    auto Raw = ir.CreateShuffleVector(res.rate_map_raw_position, {0, 1});
+    Original = ir.CreateSelect(Same, ir.CreateFPToSI(Raw, air.getIntTy(2)), Original);
+    Mapped = ir.CreateAnd(Mapped, ir.CreateNot(Same));
+  }
+  auto Entry = ir.GetInsertBlock();
+  auto Translate = llvm::BasicBlock::Create(ctx.llvm, "rate_map_read", ctx.function);
+  auto Join = llvm::BasicBlock::Create(ctx.llvm, "rate_map_read_join", ctx.function);
+  ir.CreateCondBr(Mapped, Translate, Join);
+  ir.SetInsertPoint(Translate);
+  auto Table = RateMapTable(Metadata);
+  llvm::Value *Translated = Normalized ? RateMapPhysical(Original, true, Table) : RateMapTexelTable(Original, Table);
+  auto End = ir.GetInsertBlock();
+  ir.CreateBr(Join);
+  ir.SetInsertPoint(Join);
+  auto Result = ir.CreatePHI(Original->getType(), 2);
+  Result->addIncoming(Original, Entry);
+  Result->addIncoming(Translated, End);
+  return Result;
+}
+
+llvm::Value *
+Converter::RateMapTexel(llvm::Value *Address, llvm::Value *Metadata, bool OwnPixel, int Mode) {
+  return RateMapBranch(Address, Metadata, false, OwnPixel, Mode);
+}
+
+llvm::Value *
+Converter::RateMapCoord(llvm::Value *Coord, llvm::Value *Metadata, int Mode) {
+  return RateMapBranch(Coord, Metadata, true, false, Mode);
+}
+
+llvm::Value *
 Converter::ClampArrayIndex(llvm::Value *ShaderValue, llvm::Value *Metadata) {
   using namespace llvm::air;
   auto rounded = air.CreateFPUnOp(AIRBuilder::rint, ShaderValue);
@@ -1567,10 +1744,13 @@ Converter::operator()(const InstSample &sample) {
   case Texture::depth2d:
   case Texture::texture2d:
     Coord = LoadOperand(sample.src_address, kMaskVecXY);
+    Coord = RateMapCoord(Coord, Tex->Metadata, Tex->RateMapMode);
     break;
   case Texture::depth2d_array:
   case Texture::texture2d_array:
     Coord = LoadOperand(sample.src_address, kMaskVecXY);
+    // Two-layer eye targets share one map: every layer has the same layout.
+    Coord = RateMapCoord(Coord, Tex->Metadata, Tex->RateMapMode);
     ArrayIndex = LoadOperand(sample.src_address, kMaskComponentZ);
     ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
     break;
@@ -1632,10 +1812,13 @@ Converter::operator()(const InstSampleLOD &sample) {
   case Texture::depth2d:
   case Texture::texture2d:
     Coord = LoadOperand(sample.src_address, kMaskVecXY);
+    Coord = RateMapCoord(Coord, Tex->Metadata, Tex->RateMapMode);
     break;
   case Texture::depth2d_array:
   case Texture::texture2d_array:
     Coord = LoadOperand(sample.src_address, kMaskVecXY);
+    // Two-layer eye targets share one map: every layer has the same layout.
+    Coord = RateMapCoord(Coord, Tex->Metadata, Tex->RateMapMode);
     ArrayIndex = LoadOperand(sample.src_address, kMaskComponentZ);
     ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
     break;
@@ -2563,11 +2746,9 @@ Converter::LoadInterpolant(uint32_t Index) {
     return {};
 
   auto interpolant = res.interpolant_map[Index];
-  auto h = interpolant.interpolant(nullptr).build(ctx);
-  if (h.takeError())
-    return {};
+  auto h = ctx.function->getArg(interpolant.arg_index);
 
-  return llvm::Optional<InterpolantHandle>({h.get(), interpolant.perspective});
+  return llvm::Optional<InterpolantHandle>({h, interpolant.perspective});
 }
 
 void
@@ -2639,18 +2820,14 @@ Converter::operator()(const InstMaskedSumOfAbsDiff &msad) {
 
   StoreOperand(msad.dst, Result);
 }
-
 void
 Converter::operator()(const InstEmit &) {
-  if (res.call_emit().build(ctx).takeError()) {
-    // TODO
-  }
+  res.call_emit();
 }
+
 void
 Converter::operator()(const InstCut &) {
-  if (res.call_cut().build(ctx).takeError()) {
-    // TODO
-  }
+  res.call_cut();
 }
 
 llvm::Value *

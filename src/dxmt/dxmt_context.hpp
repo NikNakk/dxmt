@@ -17,6 +17,8 @@
  */
 
 #pragma once
+#include <vector>
+#include "dxmt_tbdr_audit.hpp"
 
 #include "Metal.hpp"
 #include "dxmt_buffer.hpp"
@@ -31,13 +33,17 @@
 #include "dxmt_scaler.hpp"
 #include "dxmt_statistics.hpp"
 #include "dxmt_texture.hpp"
+#include "dxmt_scene_trace.hpp"
 #include "log/log.hpp"
 #include "rc/util_rc_ptr.hpp"
 #include "airconv_public.h"
 #include <cassert>
+#include <functional>
 
 #define DXMT_IMPLEMENT_ME __builtin_unreachable();
 #define DXMT_UNREACHABLE __builtin_unreachable();
+
+struct DXMT_RATE_MAP_SCENE_SIZES;
 
 namespace dxmt {
 
@@ -183,7 +189,32 @@ struct RenderEncoderStencilAttachmentData {
   uint8_t clear_stencil;
 };
 
+struct ResourceReadPipeline {
+  WMT::RenderPipelineState pipeline = {};
+  uint32_t kept = 0, pruned = 0;
+};
+using ResourceReadFactory = std::function<ResourceReadPipeline(const std::array<uint32_t, 4> &)>;
+struct ResourceReadStats {
+  uint64_t draws = 0, kept = 0, pruned = 0, mixed = 0, fallback = 0;
+};
+
 struct RenderEncoderData : EncoderData {
+  Rc<Texture> base_foveation_target;
+  uint64_t base_foveation_view=0;
+
+  WMT::Reference<WMT::Object> rasterization_rate_map;
+  WMT::Reference<WMT::Buffer> rate_map_positions;
+  WMTSize rate_map_logical_size={};
+  // Stay-warped experiment: the single colour target, and the layout of mapped textures this pass reads.
+  std::array<Rc<Texture>, 8> rate_map_targets;
+  Rc<Texture> rate_map_depth_target;
+  bool rate_map_excluded = false;
+  // A second read layout (SM50_BINDING_INDEX_RATE_MAP_READ2): a target rendered under another map.
+  WMT::Reference<WMT::Buffer> rate_map_read, rate_map_read2;
+  std::array<uint32_t, 4> current_read_slots = {};
+  ResourceReadFactory resource_read_factory;
+  WMT::RenderPipelineState resource_read_full_pso = {};
+  ResourceReadStats resource_read_stats;
   std::array<RenderEncoderColorAttachmentData, 8> colors;
   RenderEncoderDepthAttachmentData depth;
   RenderEncoderStencilAttachmentData stencil;
@@ -210,9 +241,15 @@ struct RenderEncoderData : EncoderData {
   bool use_emulated_so = 0;
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
+  // Pipeline cache owns both handles. Decide after all resource bindings and pass merging.
+  std::vector<std::pair<WMT::RenderPipelineState, WMT::RenderPipelineState>> no_read_pipelines;
 };
 
 struct ComputeEncoderData : EncoderData {
+  WMT::Reference<WMT::Buffer> rate_map_read, rate_map_read2;
+  WMT::Reference<WMT::Buffer> base_foveation_forward;
+  WMT::Reference<WMT::ComputePipelineState> base_foveation_pipeline;
+
   wmtcmd_compute_nop cmd_head;
   wmtcmd_base *cmd_tail;
   WMT::Buffer allocated_argbuf;
@@ -378,6 +415,16 @@ public:
         track<stage>(tracker, flags);
       }
     }
+    sceneTrace("access encoder=%llu stage=%u flags=%d resource=%p allocation=%p native=%llx width=%u height=%u format=%u samples=%u layers=%u level=%u slice=%u",
+        (unsigned long long)(encoder_current ? encoder_current->id : 0), unsigned(stage), flags,
+        texture.ptr(), allocation, (unsigned long long)allocation->texture().handle, texture->width(), texture->height(),
+        unsigned(texture->pixelFormat()), texture->sampleCount(), texture->arrayLength(), level, slice);
+    if (layoutAuditFrame(currentFrameId()))
+      layoutAudit("access frame=%llu encoder=%llu type=%u stage=%u flags=%d resource=%p width=%u height=%u format=%u samples=%u layers=%u mips=%u",
+          (unsigned long long)currentFrameId(), (unsigned long long)(encoder_current ? encoder_current->id : 0),
+          unsigned(encoder_current ? encoder_current->type : EncoderType::Null), unsigned(stage), flags, texture.ptr(),
+          texture->width(), texture->height(), unsigned(texture->pixelFormat()), texture->sampleCount(),
+          texture->arrayLength(), texture->miplevelCount());
     return allocation->texture();
   }
 
@@ -401,6 +448,16 @@ public:
         }
       }
     }
+    sceneTrace("access encoder=%llu stage=%u flags=%d resource=%p allocation=%p native=%llx width=%u height=%u format=%u samples=%u layers=%u view=%llx",
+        (unsigned long long)(encoder_current ? encoder_current->id : 0), unsigned(stage), flags,
+        texture.ptr(), allocation, (unsigned long long)view.texture.handle, texture->width(), texture->height(),
+        unsigned(texture->pixelFormat()), texture->sampleCount(), texture->arrayLength(), (unsigned long long)viewId);
+    if (layoutAuditFrame(currentFrameId()))
+      layoutAudit("access frame=%llu encoder=%llu type=%u stage=%u flags=%d resource=%p width=%u height=%u format=%u samples=%u layers=%u mips=%u",
+          (unsigned long long)currentFrameId(), (unsigned long long)(encoder_current ? encoder_current->id : 0),
+          unsigned(encoder_current ? encoder_current->type : EncoderType::Null), unsigned(stage), flags, texture.ptr(),
+          texture->width(), texture->height(), unsigned(texture->pixelFormat()), texture->sampleCount(),
+          texture->arrayLength(), texture->miplevelCount());
     return view;
   }
 
@@ -684,10 +741,30 @@ public:
   };
 
   void clearColor(Rc<Texture> &&texture, uint64_t viewId, unsigned arrayLength, WMTClearColor color);
+  // Stay-warped foveation: whether a render pass of this shape will be mapped, and the
+  // relayout of a colour target it loads (dxmt_context.cpp). No pass may be current.
+  bool willMapRenderPass(bool excluded, unsigned targets, bool depth, bool stencil, WMTPixelFormat depth_format,
+                         unsigned samples, unsigned layers, unsigned width, unsigned height);
+  void relayoutForMappedPass(const Rc<Texture> &target);
   void clearDepthStencil(
       Rc<Texture> &&texture, uint64_t viewId, unsigned arrayLength, unsigned flag, float depth, uint8_t stencil
   );
   void resolveTexture(Rc<Texture> &&src, TextureViewKey src_view, Rc<Texture> &&dst, TextureViewKey dst_view);
+
+  // Encode-thread state. Each render pass retains its own immutable snapshot.
+  WMT::Reference<WMT::Object> rasterization_rate_map;
+  WMT::Reference<WMT::Buffer> rate_map_positions;
+  WMTSize rate_map_logical_size={};
+
+  TBDRAuditStats tbdr_audit;
+  bool stay_warped_ready = false;
+  void prepareStayWarped();
+  WMT::Reference<WMT::Object> base_foveation_map;
+  WMT::Reference<WMT::Buffer> base_foveation_forward, base_foveation_inverse;
+  WMT::Reference<WMT::ComputePipelineState> base_foveation_pipeline;
+  Rc<Texture> base_foveation_hidden;
+  WMTSize base_foveation_size={};
+  bool prepareBaseFoveation(unsigned width, unsigned height);
 
   RenderEncoderData *startRenderPass(
       uint8_t dsv_planar_flags, uint8_t dsv_readonly_flags, uint8_t render_target_count, uint64_t argument_buffer_size
@@ -774,6 +851,11 @@ public:
   uint64_t currentSeqId() {return seq_id_;}
 
   uint64_t currentFrameId() {return frame_id_;}
+  // Precedes the bind rows of one shader's argument table.
+  void layoutAuditShader(unsigned stage, const char *sha1) {
+    layoutAudit("shader frame=%llu encoder=%llu stage=%u sha1=%s", (unsigned long long)frame_id_,
+                (unsigned long long)(encoder_current ? encoder_current->id : 0), stage, sha1);
+  }
 
   CommandQueue& queue() { return queue_;}
 
@@ -796,6 +878,21 @@ public:
   currentDeferredVisibilityQuery(uint32_t query_id) {
     assert(!deferred_visibility_query_stack_.empty());
     return deferred_visibility_query_stack_.back()[query_id];
+  }
+  // Timestamp queries of the command list being replayed, made for this execution.
+  void
+  pushDeferredTimestampQueries(Rc<TimestampQuery> *list) {
+    deferred_timestamp_query_stack_.push_back(list);
+  }
+  void
+  popDeferredTimestampQueries() {
+    assert(!deferred_timestamp_query_stack_.empty());
+    deferred_timestamp_query_stack_.pop_back();
+  }
+  Rc<TimestampQuery>
+  currentDeferredTimestampQuery(uint32_t query_id) {
+    assert(!deferred_timestamp_query_stack_.empty());
+    return deferred_timestamp_query_stack_.back()[query_id];
   }
 
   void sampleTimestamp(Rc<TimestampQuery> &&query);
@@ -841,6 +938,7 @@ public:
   EmulatedCommandContext emulated_cmd;
   ClearRTV<ArgumentEncodingContext> clear_rt_cmd;
   DepthStencilBlitContext blit_depth_stencil_cmd;
+  RateMapUnwarpContext rate_map_unwarp_cmd;
   ClearUAV<ArgumentEncodingContext> clear_uav_cmd;
   MTLFXMVScaleContext mv_scale_cmd;
   TileBarrierContext tile_barrier_cmd;
@@ -889,6 +987,11 @@ private:
 
   uint64_t seq_id_;
   uint64_t frame_id_;
+  // Stay-warped foveation: draws per render-target size in the frame being encoded.
+  struct SceneSizeCount { uint32_t width, height, draws, passes; };
+  std::vector<SceneSizeCount> scene_sizes_;
+  uint64_t scene_sizes_frame_ = 0;
+  void countSceneSize(const RenderEncoderData *render);
 
   struct chunk {
     void *ptr;
@@ -920,6 +1023,9 @@ private:
   Flags<FeatureCompatibility> compatibility_flag_;
   TimestampQueryState timestamp_state_;
   std::vector<Rc<VisibilityResultQuery> *> deferred_visibility_query_stack_;
+  std::vector<Rc<TimestampQuery> *> deferred_timestamp_query_stack_;
+  // queue_.event value signalled at the end of the last command buffer encoded here.
+  uint64_t last_flushed_event_seq_id_ = 0;
 
   WMT::Reference<WMT::Event> barrier_event_;
   uint64_t barrier_index_ = 0;
@@ -1015,5 +1121,9 @@ ArgumentEncodingContext::track<PipelineStage::Pixel>(GenericAccessTracker &track
     tracker.accessSharedFragment(currentEncoderId(), current_encoder->fence_wait, barrier_state);
   return;
 }
+
+// Stay-warped foveation: the busiest render-target sizes of the last completed frame
+// (dxmt_context.cpp); DXMT_RATE_MAP_SCENE_SIZES in dxmt_native_interop.h.
+void rateMapSceneSizes(::DXMT_RATE_MAP_SCENE_SIZES *out);
 
 } // namespace dxmt

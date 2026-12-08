@@ -23,12 +23,23 @@ winemetal_unix_ld_args = [
   '-lsqlite3',
 ]
 winemetal_unix_link_depends = []
+threshold_foveation_args = []
+threshold_foveation_root = get_option('threshold_foveation_root')
+if threshold_foveation_root != ''
+  threshold_foveation_library = threshold_foveation_root / 'lib/libthreshold_foveation.dylib'
+  if not fs.is_file(threshold_foveation_library)
+    error('Build the shared foveation library for the native bridge architecture first')
+  endif
+  threshold_foveation_args = ['-DTHRESHOLD_SHARED_FOVEATION=1', '-I' + threshold_foveation_root / 'include']
+  winemetal_unix_ld_args += [threshold_foveation_library, '-Wl,-rpath,' + threshold_foveation_root / 'lib']
+  winemetal_unix_link_depends += threshold_foveation_library
+endif
 
 shared_library('winemetal', winemetal_unix_src,
   name_prefix         : '',
   dependencies        : [ airconv_dep_darwin ],
   include_directories : dxmt_include_path,
-  c_args              : ['-ObjC'],
+  c_args              : ['-ObjC'] + threshold_foveation_args,
   link_args           : winemetal_unix_ld_args,
   native              : true,
   name_suffix         : 'so',

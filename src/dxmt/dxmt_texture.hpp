@@ -84,6 +84,10 @@ struct TextureViewKey {
 
 class Texture;
 class TextureAllocation;
+class CommandQueue;
+
+// queue a texture for an on-demand PixelFormatView upgrade (dxmt_command_queue.cpp)
+void RequestPixelFormatViewUpgrade(CommandQueue *queue, Texture *texture);
 
 class TextureView {
 public:
@@ -146,6 +150,8 @@ public:
   }
 
   Texture *descriptor;
+  // the Metal usage this allocation was created with
+  WMTTextureUsage usage;
   void *mappedMemory;
   uint64_t gpuResourceID;
   mach_port_t machPort;
@@ -178,6 +184,7 @@ class Texture {
 public:
 
   Rc<TextureAllocation> importNative(const char *bootstrap_name);
+  Rc<TextureAllocation> importNativeObject(uint64_t object);
   void incRef();
   void decRef();
 
@@ -275,6 +282,12 @@ public:
     return info_.mipmap_level_count;
   }
 
+  // Encode-thread-only state. Render passes retain immutable snapshots.
+  WMT::Reference<WMT::Object> rasterization_rate_map;
+  // Set while the contents are in a rate map's physical layout (DXMT_RATE_MAP_READ).
+  WMT::Reference<WMT::Buffer> rate_map_layout;
+  // Imported native storage (an OpenXR swapchain image): something outside DXMT reads it.
+  bool external_storage = false;
   TextureViewKey fullView;
 
   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags);
@@ -288,6 +301,23 @@ public:
   TextureViewKey checkViewUseFormat(TextureViewKey key, WMTPixelFormat format);
 
   Rc<TextureAllocation> rename(Rc<TextureAllocation> &&newAllocation);
+
+  /**
+  On-demand PixelFormatView: a texture created without the usage (so Metal can compress it)
+  gets it when a view first reinterprets its data. The view's creation queues an upgrade on
+  `queue`; its encode thread then copies the current allocation into a new one with the usage
+  and renames, before encoding the next chunk. Null: the texture is never upgraded.
+  */
+  void
+  setPixelFormatViewUpgradeQueue(CommandQueue *queue) {
+    pfv_upgrade_queue_ = queue;
+  }
+  // a view in `format` would need PixelFormatView usage this texture does not have (yet)
+  bool needsPixelFormatViewUpgrade(WMTPixelFormat format);
+  // queue the upgrade if a view in `format` needs it; true if queued now or earlier
+  bool requestPixelFormatViewUpgradeFor(WMTPixelFormat format);
+  // encode thread: add the usage; false if the texture already had it
+  bool addPixelFormatViewUsage();
 
   Texture(const WMTTextureInfo &info, WMT::Device device);
 
@@ -307,6 +337,8 @@ private:
   small_vector<TextureViewDescriptor, 4> viewDescriptors_;
   dxmt::shared_mutex mutex_;
   WMT::Device device_;
+  CommandQueue *pfv_upgrade_queue_ = nullptr;
+  std::atomic<bool> pfv_upgrade_requested_ = false;
 };
 
 class RenamableTexturePool {

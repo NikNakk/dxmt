@@ -134,7 +134,10 @@ extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
     return E_INVALIDARG;
 
   if (!pAdapter) {
-    // Ignore DriverType
+    // https://msdn.microsoft.com/en-us/library/windows/desktop/ff476082(v=vs.85).aspx
+    if (DriverType == D3D_DRIVER_TYPE_UNKNOWN || (DriverType == D3D_DRIVER_TYPE_SOFTWARE && !Software)) {
+      return E_INVALIDARG;
+    }
     if (DriverType != D3D_DRIVER_TYPE_HARDWARE)
       WARN("D3D11CreateDevice: Unsupported driver type ", DriverType);
     // We'll use the first adapter returned by a DXGI factory
@@ -230,11 +233,14 @@ extern "C" HRESULT __stdcall D3D11On12CreateDevice(
 
 #ifdef _WIN32
 
+#include "d3d11_remote_layer.hpp"
+
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {  
   if (reason != DLL_PROCESS_ATTACH)
     return TRUE;
 
   DisableThreadLibraryCalls(instance);
+  dxmt::StartRemoteLayerHost();
   return TRUE;
 }
 

@@ -9,6 +9,7 @@ d3d11_src = [
   'd3d11_shader.cpp',
   'd3d11_state_object.cpp',
   'd3d11_swapchain.cpp',
+  'd3d11_remote_layer.cpp',
   'd3d11_texture.cpp',
   'd3d11_buffer.cpp',
   'd3d11.cpp',
@@ -27,6 +28,7 @@ d3d11_src = [
   'd3d11_context_def.cpp',
   'd3d11_multithread.cpp',
   'd3d11_fence.cpp',
+  'd3d11_surface.cpp',
 ]
 
 d3d10_src = [

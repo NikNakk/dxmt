@@ -149,6 +149,8 @@ public:
       D3D11_MAPPED_SUBRESOURCE *pMappedResource) override {
     UINT buffer_length = 0, &row_pitch = buffer_length;
     UINT bind_flag = 0, &depth_pitch = bind_flag;
+    if (unlikely(!pResource))
+      return E_INVALIDARG;
     if (auto dynamic = GetDynamicBuffer(pResource, &buffer_length, &bind_flag)) {
       if (!pMappedResource)
         return E_INVALIDARG;
@@ -262,6 +264,9 @@ public:
       }
       return S_OK;
     }
+    if (pMappedResource == nullptr) {
+      UNIMPLEMENTED("map-on-default: map");
+    }
     return E_FAIL;
   }
 
@@ -270,6 +275,8 @@ public:
   Unmap(ID3D11Resource *pResource, UINT Subresource) override {
     UINT buffer_length = 0, &row_pitch = buffer_length;
     UINT bind_flag = 0, &depth_pitch = bind_flag;
+    if (unlikely(!pResource))
+      return;
     if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
       BlitObject texture(device, pResource);
       UpdateTexture(TextureUpdateCommand(texture, Subresource, nullptr),
@@ -337,8 +344,15 @@ public:
       ctx_state.current_cmdlist->issued_event_query.push_back(static_cast<MTLD3D11EventQuery *>(pAsync));
       break;
     case D3D11_QUERY_TIMESTAMP: {
+      // Sample where the query sits in the command list, not when the list is executed: queries issued
+      // all at once on execution would bracket none of the list's work.
       promote_flush = true;
+      uint32_t query_id = ctx_state.current_cmdlist->issued_timestamp_query.size();
       ctx_state.current_cmdlist->issued_timestamp_query.push_back(static_cast<MTLD3D11TimestampQuery *>(pAsync));
+      InvalidateCurrentPass(true);
+      EmitOP([query_id](ArgumentEncodingContext &enc) mutable {
+        enc.sampleTimestamp(enc.currentDeferredTimestampQuery(query_id));
+      });
       break;
     }
     case D3D11_QUERY_OCCLUSION:
@@ -400,6 +414,8 @@ public:
 
     ctx_state.current_cmdlist->promote_flush = promote_flush;
     promote_flush = false;
+    ctx_state.current_cmdlist->work = work_since_commit_;
+    work_since_commit_ = 0;
 
     for (const auto &[_, building_query] : ctx_state.building_visibility_queries) {
       End(building_query.first.ptr());
@@ -428,6 +444,8 @@ public:
     return D3D11_DEVICE_CONTEXT_DEFERRED;
   }
 
+  virtual void DebugDumpExternalTarget() override {}
+
   virtual void WaitUntilGPUIdle() override{
       // nop
   };
@@ -454,6 +472,11 @@ public:
   STDMETHODCALLTYPE
   GetContextFlags() override {
     return context_flag;
+  }
+
+  void STDMETHODCALLTYPE
+  SwapDeviceContextState(ID3DDeviceContextState *pState, ID3DDeviceContextState **ppPreviousState) override {
+    // MSDN: SwapDeviceContextState is not supported on a deferred context.
   }
 
   HRESULT

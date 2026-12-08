@@ -19,6 +19,10 @@
 #include "dxmt_texture.hpp"
 #include "dxmt_residency.hpp"
 #include "wsi_platform.hpp"
+#include "dxmt_format.hpp"
+#include "log/log.hpp"
+#include "util_env.hpp"
+#include "dxmt_tbdr_audit.hpp"
 #include <atomic>
 #include <cassert>
 
@@ -48,6 +52,14 @@ TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureV
     allocation(allocation),
     key(descriptor, index, allocation->descriptor->miplevelCount()) {
   auto parent = allocation->texture();
+  // An allocation made before an on-demand PixelFormatView upgrade cannot have views that
+  // reinterpret its data (Metal rejects them). Commands never use them on that allocation, since
+  // the upgrade runs before any command that uses such a view; give it a storage-format view.
+  if (!(allocation->usage & WMTTextureUsagePixelFormatView) &&
+      ViewNeedsPixelFormatView(
+          ORIGINAL_FORMAT(allocation->descriptor->pixelFormat()), ORIGINAL_FORMAT(descriptor.format)
+      ))
+    descriptor.format = ORIGINAL_FORMAT(allocation->descriptor->pixelFormat());
   texture = parent.newTextureView(
       descriptor.format, descriptor.type, descriptor.firstMiplevel, descriptor.miplevelCount,
       descriptor.firstArraySlice, descriptor.arraySize,
@@ -60,6 +72,7 @@ TextureAllocation::TextureAllocation(
     unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
 ) :
     descriptor(descriptor),
+    usage(info.usage),
     mappedMemory(mapped_buffer),
     buffer_(std::move(buffer)),
     flags_(flags) {
@@ -78,11 +91,17 @@ TextureAllocation::TextureAllocation(
     Flags<TextureAllocationFlag> flags
 ) :
     descriptor(descriptor),
+    usage(textureDescriptor.usage),
     obj_(std::move(texture)),
     flags_(flags) {
   mappedMemory = nullptr;
   gpuResourceID = textureDescriptor.gpu_resource_id;
   machPort = textureDescriptor.mach_port;
+  if(uint64_t(textureDescriptor.width)*textureDescriptor.height>=262144 &&
+      (usage&(WMTTextureUsageRenderTarget|WMTTextureUsageShaderWrite)) && tbdrAuditDetailRow())
+    tbdrAuditLog("allocation resource=%p allocation=%p native=%llx width=%u height=%u layers=%u samples=%u mips=%u format=%u usage=%u options=%u",
+      descriptor,this,(unsigned long long)obj_.handle,textureDescriptor.width,textureDescriptor.height,textureDescriptor.array_length,
+      textureDescriptor.sample_count,textureDescriptor.mipmap_level_count,unsigned(textureDescriptor.pixel_format),unsigned(usage),unsigned(textureDescriptor.options));
   fenceTrackers.resize(
       flags.test(TextureAllocationFlag::ShaderReadonly) ? 1 : descriptor->arrayLength() * descriptor->miplevelCount()
   );
@@ -128,9 +147,47 @@ Texture::createView(TextureViewDescriptor const &descriptor) {
       continue;
     return TextureViewKey(descriptor, i, info_.mipmap_level_count);
   }
+  // DXMT_LOG_TEXTURE_USAGE=1: log views that reinterpret a large texture's data.
+  static const bool log_views = env::getEnvVar("DXMT_LOG_TEXTURE_USAGE") == "1";
+  if (log_views && info_.width * info_.height >= 1000000 &&
+      ViewNeedsPixelFormatView(info_.pixel_format, descriptor.format)) {
+    WARN("texture view reinterprets: ", info_.width, "x", info_.height, " samples=", info_.sample_count,
+         " storage_format=", (uint32_t)info_.pixel_format, " view_format=", (uint32_t)descriptor.format,
+         " has_pixel_format_view=", (info_.usage & WMTTextureUsagePixelFormatView) ? 1 : 0);
+  }
   viewDescriptors_.push_back(descriptor);
   version_ = version_ + 1;
+  bool needs_upgrade = pfv_upgrade_queue_ && !(info_.usage & WMTTextureUsagePixelFormatView) &&
+                       ViewNeedsPixelFormatView(ORIGINAL_FORMAT(info_.pixel_format), ORIGINAL_FORMAT(descriptor.format));
+  lock.unlock();
+  if (needs_upgrade && !pfv_upgrade_requested_.exchange(true))
+    RequestPixelFormatViewUpgrade(pfv_upgrade_queue_, this);
   return TextureViewKey(descriptor, i, info_.mipmap_level_count);
+}
+
+bool
+Texture::needsPixelFormatViewUpgrade(WMTPixelFormat format) {
+  std::shared_lock<dxmt::shared_mutex> lock(mutex_);
+  return pfv_upgrade_queue_ && !(info_.usage & WMTTextureUsagePixelFormatView) &&
+         ViewNeedsPixelFormatView(ORIGINAL_FORMAT(info_.pixel_format), ORIGINAL_FORMAT(format));
+}
+
+bool
+Texture::requestPixelFormatViewUpgradeFor(WMTPixelFormat format) {
+  if (!needsPixelFormatViewUpgrade(format))
+    return pfv_upgrade_requested_.load();
+  if (!pfv_upgrade_requested_.exchange(true))
+    RequestPixelFormatViewUpgrade(pfv_upgrade_queue_, this);
+  return true;
+}
+
+bool
+Texture::addPixelFormatViewUsage() {
+  std::unique_lock<dxmt::shared_mutex> lock(mutex_);
+  if (info_.usage & WMTTextureUsagePixelFormatView)
+    return false;
+  info_.usage = (WMTTextureUsage)(info_.usage | WMTTextureUsagePixelFormatView);
+  return true;
 }
 
 Texture::Texture(const WMTTextureInfo &descriptor, WMT::Device device) :
@@ -251,6 +308,20 @@ Rc<TextureAllocation>
 Texture::importNative(const char *name) {
   WMTTextureInfo info = info_;
   WMT::Reference<WMT::Texture> texture(MTLDevice_importSharedTexture(device_.handle, name, &info));
+  if (!texture) return nullptr;
+  Flags<TextureAllocationFlag> flags;
+  flags.set(TextureAllocationFlag::Shared);
+  if (info.options & WMTResourceStorageModePrivate) flags.set(TextureAllocationFlag::GpuPrivate);
+  if (info.options & WMTResourceHazardTrackingModeUntracked) flags.set(TextureAllocationFlag::NoTracking);
+  if (!(info.usage & (WMTTextureUsageShaderWrite | WMTTextureUsageRenderTarget)))
+    flags.set(TextureAllocationFlag::ShaderReadonly);
+  return new TextureAllocation(this, std::move(texture), info, flags);
+}
+
+Rc<TextureAllocation>
+Texture::importNativeObject(uint64_t object) {
+  WMTTextureInfo info = info_;
+  WMT::Reference<WMT::Texture> texture(MTLDevice_retainTextureObject(device_.handle, object, &info));
   if (!texture) return nullptr;
   Flags<TextureAllocationFlag> flags;
   flags.set(TextureAllocationFlag::Shared);

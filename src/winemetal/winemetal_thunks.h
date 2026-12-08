@@ -89,11 +89,32 @@ struct unixcall_mtldevice_newtexture {
   obj_handle_t ret;
 };
 
+struct unixcall_mtldevice_retainobject {
+  obj_handle_t device;
+  obj_handle_t object;
+  struct WMTMemoryPointer info;
+  obj_handle_t ret;
+};
+
 struct unixcall_mtldevice_importtexture {
   obj_handle_t device;
   struct WMTMemoryPointer info;
   obj_handle_t ret;
   char name[128];
+};
+
+struct unixcall_mtltexture_sharedmachport {
+  obj_handle_t texture;
+  mach_port_t ret;
+  uint32_t padding;
+};
+
+struct unixcall_mtldevice_newsharedbuffer {
+  obj_handle_t device;
+  struct WMTMemoryPointer info;
+  obj_handle_t ret;
+  mach_port_t mach_port;
+  uint32_t padding;
 };
 
 struct unixcall_mtlbuffer_newtexture {
@@ -442,6 +463,21 @@ struct unixcall_mtldevice_newicb {
   obj_handle_t ret;
 };
 
+struct unixcall_rate_map_inverse_positions {
+  obj_handle_t device, map, ret;
+  struct WMTSize logical_size;
+};
+
+struct unixcall_base_foveation {
+  obj_handle_t device, pipeline;
+  uint32_t width, height;
+  struct WMTBaseFoveation result;
+};
+
+struct unixcall_stereo_rate_map {
+  obj_handle_t device, ret;
+  uint32_t width, height, rate_percent;
+};
 #pragma pack(pop)
 
 #endif

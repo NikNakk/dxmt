@@ -1070,6 +1070,51 @@ MTLDevice_importSharedTexture(obj_handle_t device, const char *name, struct WMTT
   return params.ret;
 }
 
+WINEMETAL_API mach_port_t
+MTLTexture_createSharedMachPort(obj_handle_t texture) {
+  struct unixcall_mtltexture_sharedmachport params = {0};
+  params.texture = texture;
+  UNIX_CALL(151, &params);
+  return params.ret;
+}
+
+WINEMETAL_API uint32_t
+WMTRemoteLayerContextId(obj_handle_t view) {
+  struct unixcall_generic_obj_uint64_ret params = {0};
+  params.handle = view;
+  UNIX_CALL(152, &params);
+  return (uint32_t)params.ret;
+}
+
+WINEMETAL_API void
+WMTSetRemoteLayerFrame(obj_handle_t layer, uint32_t width, uint32_t height) {
+  struct unixcall_generic_obj_uint64_noret params = {0};
+  params.handle = layer;
+  params.arg = ((uint64_t)width << 32) | height;
+  UNIX_CALL(154, &params);
+}
+
+WINEMETAL_API obj_handle_t
+WMTHostRemoteLayer(intptr_t hwnd, uint32_t context_id) {
+  struct unixcall_generic_obj_uint64_obj_ret params = {0};
+  params.handle = (obj_handle_t)(uint64_t)hwnd;
+  params.arg = context_id;
+  UNIX_CALL(153, &params);
+  return params.ret;
+}
+
+WINEMETAL_API obj_handle_t
+MTLDevice_newSharedBuffer(obj_handle_t device, struct WMTBufferInfo *info, mach_port_t *mach_port) {
+  if (!info || !mach_port) return 0;
+  struct unixcall_mtldevice_newsharedbuffer params = {0};
+  params.device = device;
+  WMT_MEMPTR_SET(params.info, info);
+  params.mach_port = *mach_port;
+  UNIX_CALL(150, &params);
+  *mach_port = params.mach_port;
+  return params.ret;
+}
+
 WINEMETAL_API obj_handle_t
 MTLDevice_importSharedEvent(obj_handle_t device, const char *name) {
   if (!name || strnlen(name, 128) == 128) return 0;
@@ -1351,4 +1396,72 @@ MTLTexture_getBytes(
   params.bytes_per_row = bytes_per_row;
   params.bytes_per_image = bytes_per_image;
   UNIX_CALL(145, &params);
+}
+
+WINEMETAL_API obj_handle_t
+MTLDevice_retainTextureObject(obj_handle_t device, obj_handle_t texture, struct WMTTextureInfo *info) {
+  if (!device || !texture || !info) return 0;
+  struct unixcall_mtldevice_retainobject params = {0};
+  params.device = device;
+  params.object = texture;
+  WMT_MEMPTR_SET(params.info, info);
+  UNIX_CALL(148, &params);
+  return params.ret;
+}
+
+WINEMETAL_API obj_handle_t
+MTLDevice_retainEventObject(obj_handle_t device, obj_handle_t event) {
+  if (!device || !event) return 0;
+  struct unixcall_mtldevice_retainobject params = {0};
+  params.device = device;
+  params.object = event;
+  UNIX_CALL(149, &params);
+  return params.ret;
+}
+
+WINEMETAL_API obj_handle_t
+MTLDevice_retainRasterizationRateMap(obj_handle_t device, obj_handle_t map) {
+  if (!device || !map) return 0;
+  struct unixcall_mtldevice_retainobject params = {0};
+  params.device = device;
+  params.object = map;
+  UNIX_CALL(155, &params);
+  return params.ret;
+}
+
+WINEMETAL_API obj_handle_t
+MTLDevice_retainRasterizationRateMapForSize(obj_handle_t device, obj_handle_t map, uint32_t width, uint32_t height) {
+  if (!device || !map) return 0;
+  struct WMTSize size = {width, height, 1};
+  struct unixcall_mtldevice_retainobject params = {0};
+  params.device = device;
+  params.object = map;
+  WMT_MEMPTR_SET(params.info, &size);
+  UNIX_CALL(155, &params);
+  return params.ret;
+}
+
+WINEMETAL_API obj_handle_t
+MTLDevice_rateMapInversePositions(obj_handle_t device, obj_handle_t map, struct WMTSize *logical_size) {
+  struct unixcall_rate_map_inverse_positions params = {0};
+  params.device=device; params.map=map;
+  UNIX_CALL(156,&params);
+  if(logical_size) *logical_size=params.logical_size;
+  return params.ret;
+}
+
+WINEMETAL_API void
+MTLDevice_newBaseFoveation(obj_handle_t device, uint32_t width, uint32_t height,
+    obj_handle_t pipeline, struct WMTBaseFoveation *result) {
+  struct unixcall_base_foveation params={0};
+  params.device=device;params.width=width;params.height=height;params.pipeline=pipeline;
+  UNIX_CALL(157,&params); *result=params.result;
+}
+
+WINEMETAL_API obj_handle_t
+MTLDevice_newStereoRateMap(obj_handle_t device, uint32_t width, uint32_t height, uint32_t rate_percent) {
+  struct unixcall_stereo_rate_map params={0};
+  params.device=device;params.width=width;params.height=height;params.rate_percent=rate_percent;
+  UNIX_CALL(158,&params);
+  return params.ret;
 }

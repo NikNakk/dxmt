@@ -696,6 +696,7 @@ struct WMTRenderPassInfo {
   uint32_t render_target_height;
   uint32_t render_target_width;
   obj_handle_t visibility_buffer;
+  obj_handle_t rasterization_rate_map;
 };
 
 WINEMETAL_API obj_handle_t MTLCommandBuffer_renderCommandEncoder(obj_handle_t cmdbuf, struct WMTRenderPassInfo *info);
@@ -1995,6 +1996,31 @@ WINEMETAL_API obj_handle_t MTLDevice_newSharedTexture(obj_handle_t device, struc
 WINEMETAL_API obj_handle_t MTLDevice_importSharedTexture(obj_handle_t device, const char *name,
                                                        struct WMTTextureInfo *expected_info);
 WINEMETAL_API obj_handle_t MTLDevice_importSharedEvent(obj_handle_t device, const char *name);
+WINEMETAL_API obj_handle_t MTLDevice_retainTextureObject(obj_handle_t device, obj_handle_t texture,
+                                                       struct WMTTextureInfo *info);
+WINEMETAL_API obj_handle_t MTLDevice_retainEventObject(obj_handle_t device, obj_handle_t event);
+
+/*
+ * Shared-storage buffer whose pages are shared through a Mach memory entry.
+ * With *mach_port == 0, allocates new memory and returns its memory-entry send
+ * right in *mach_port. Otherwise maps the given memory entry (which must cover
+ * info->length rounded up to 16 KiB). Returns 0 on failure.
+ */
+/* Mach port of an existing texture's MTLSharedTextureHandle, or 0 if the
+ * texture was not created shareable. The caller owns the send right. */
+WINEMETAL_API mach_port_t MTLTexture_createSharedMachPort(obj_handle_t texture);
+
+/* Cross-process presentation (DXMT_CROSS_PROCESS_SWAPCHAIN=host): the
+ * CAContext id of a view made for another process's window (0 if it is not
+ * one), and, in the window's process, a view showing that context. Release
+ * the returned view with ReleaseMetalView. */
+WINEMETAL_API uint32_t WMTRemoteLayerContextId(obj_handle_t view);
+WINEMETAL_API obj_handle_t WMTHostRemoteLayer(intptr_t hwnd, uint32_t context_id);
+/* The size of such a view's layer in the other process's window. */
+WINEMETAL_API void WMTSetRemoteLayerFrame(obj_handle_t layer, uint32_t width, uint32_t height);
+
+WINEMETAL_API obj_handle_t MTLDevice_newSharedBuffer(obj_handle_t device, struct WMTBufferInfo *info,
+                                                    mach_port_t *mach_port);
 
 WINEMETAL_API bool WMTBootstrapRegister(const char *name, mach_port_t mach_port);
 
@@ -2151,5 +2177,19 @@ WINEMETAL_API void MTLTexture_getBytes(
     obj_handle_t texture, struct WMTOrigin origin, struct WMTSize size, uint64_t level, uint64_t slice,
     struct WMTMemoryPointer data, uint64_t bytes_per_row, uint64_t bytes_per_image
 );
+
+WINEMETAL_API obj_handle_t MTLDevice_retainRasterizationRateMap(obj_handle_t device, obj_handle_t map);
+WINEMETAL_API obj_handle_t MTLDevice_retainRasterizationRateMapForSize(obj_handle_t device, obj_handle_t map, uint32_t width, uint32_t height);
+
+WINEMETAL_API obj_handle_t MTLDevice_rateMapInversePositions(obj_handle_t device, obj_handle_t map, struct WMTSize *logical_size);
+
+// Private fixed-map experiment. All returned objects carry +1 ownership.
+struct WMTBaseFoveation { obj_handle_t map, forward, pipeline; struct WMTSize physical_size; };
+WINEMETAL_API void MTLDevice_newBaseFoveation(obj_handle_t device, uint32_t width, uint32_t height,
+    obj_handle_t pipeline, struct WMTBaseFoveation *result);
+
+// Stay-warped experiment: fixed map for a double-wide stereo target, one full-rate
+// region centred in each half. rate_percent is the peripheral rate per axis. +1 ownership.
+WINEMETAL_API obj_handle_t MTLDevice_newStereoRateMap(obj_handle_t device, uint32_t width, uint32_t height, uint32_t rate_percent);
 
 #endif

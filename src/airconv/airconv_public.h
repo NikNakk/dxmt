@@ -31,6 +31,10 @@ enum SM50_BINDING_INDEX: uint32_t {
   /* For multiple stages in the same shader function */
   SM50_BINDING_INDEX_CONSTANT_BUFFER2 = 6,
   SM50_BINDING_INDEX_ARGUMENT_TABLE2 = 7,
+  SM50_BINDING_INDEX_RATE_MAP_POSITION = 8,
+  SM50_BINDING_INDEX_RATE_MAP_READ = 9,
+  // A second map's tables, for a pass that also reads a target rendered under another map.
+  SM50_BINDING_INDEX_RATE_MAP_READ2 = 10,
 
   SM50_BINDING_INDEX_ROOT_ARGUMENTS = 0,
   SM50_BINDING_INDEX_STATIC_SAMPLERS = 1,
@@ -204,6 +208,7 @@ enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE {
   SM50_SHADER_PSO_TESSELLATOR = 7,
   SM50_SHADER_ROOT_SIGNATURE = 8,
   SM50_SHADER_ROOT_SIGNATURE2 = 9,
+  SM50_SHADER_RATE_MAP_READ_MASK = 10,
   SM50_SHADER_ARGUMENT_TYPE_MAX = 0xffffffff,
 };
 
@@ -237,6 +242,10 @@ enum SM50_SHADER_METAL_VERSION {
 enum SM50_SHADER_FLAG {
   SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO = 1 << 0,
   SM50_SHADER_FLAG_DEFUSE_FMA = 1 << 1,
+  SM50_SHADER_FLAG_RATE_MAP_POSITION = 1 << 2,
+  // Separate bit so variants cached before read translation are never reused.
+  // Bits 3 to 9 were earlier versions (6: no array reads; 9: one read layout per pass).
+  SM50_SHADER_FLAG_RATE_MAP_READ = 1 << 10,
 };
 
 struct SM50_SHADER_COMMON_DATA {
@@ -257,6 +266,13 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
   uint32_t pixel_formats[8];
 };
 
+// Pixel shader specialization: bits identify SRV slots actually translated at a draw.
+struct SM50_SHADER_RATE_MAP_READ_MASK_DATA {
+  void *next;
+  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+  uint32_t slots[4];
+};
+
 struct SM50_IA_INPUT_ELEMENT {
   uint32_t reg;
   uint32_t slot;
@@ -271,6 +287,7 @@ enum SM50_INDEX_BUFFER_FORMAT {
   SM50_INDEX_BUFFER_FORMAT_NONE = 0,
   SM50_INDEX_BUFFER_FORMAT_UINT16 = 1,
   SM50_INDEX_BUFFER_FORMAT_UINT32 = 2,
+  SM50_INDEX_BUFFER_FORMAT_DYNAMIC = 3,
 };
 
 struct SM50_SHADER_IA_INPUT_LAYOUT_DATA {

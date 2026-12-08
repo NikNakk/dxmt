@@ -43,7 +43,8 @@ const GUID kGpaUUID = {0xccffef16,
                        {0xbc, 0xe3, 0xcd, 0x95, 0x33, 0x69, 0xa3, 0x9a}};
 
 class MTLD3D11DeviceImpl final : public MTLD3D11Device, public IMTLD3D11DeviceExt, public IMTLSwapChainFactory,
-                               public IDXMTNativeDevice {
+                               public IDXMTNativeDevice, public IDXMTNativeDevice2, public IDXMTNativeDevice3,
+                               public IDXMTNativeDevice4 {
 friend class MTLD3D11DXGIDevice;
 public:
   MTLD3D11DeviceImpl(
@@ -83,6 +84,37 @@ public:
 
   HRESULT STDMETHODCALLTYPE ImportSharedEvent(const char *name, ID3D11Fence **fence) override {
     return ImportNativeSharedEvent(this, name, fence);
+  }
+
+  HRESULT STDMETHODCALLTYPE GetMetalDevice(UINT64 *device) override {
+    if (!device) return E_POINTER;
+    *device = GetMTLDevice().handle;
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE ImportMetalTexture(UINT64 texture, const D3D11_TEXTURE2D_DESC *desc,
+                                                ID3D11Texture2D **out) override {
+    return ImportNativeTextureObject(this, texture, desc, out);
+  }
+
+  HRESULT STDMETHODCALLTYPE ImportMetalSharedEvent(UINT64 event, ID3D11Fence **out) override {
+    return ImportNativeEventObject(this, event, out);
+  }
+
+  HRESULT STDMETHODCALLTYPE CreateSharedTextureHandle(ID3D11Texture2D *texture, HANDLE *handle) override {
+    return ExportSharedTexture(this, texture, handle);
+  }
+
+  // The same sequence as MTLD3D11SwapChain::Present, without the present.
+  HRESULT STDMETHODCALLTYPE EndFrame() override {
+    std::unique_lock<d3d11_device_mutex> lock(mutex);
+    context_->PrepareFlush();
+    auto &queue = device_.queue();
+    queue.CurrentChunk()->signal_frame_latency_fence_ = queue.CurrentFrameSeq();
+    context_->Commit();
+    lock.unlock(); // PresentBoundary() may stall this thread on the frame latency fence
+    queue.PresentBoundary();
+    return S_OK;
   }
 
   bool IsTraced() override { return is_traced_; }
@@ -388,8 +420,9 @@ public:
       desc.RenderTarget[i].RenderTargetWriteMask =
           pBlendStateDesc->RenderTarget[i].RenderTargetWriteMask;
     }
-    auto hr = CreateBlendState1(&desc, &pBlendState1);
-    *ppBlendState = pBlendState1;
+    auto hr = CreateBlendState1(&desc, ppBlendState ? &pBlendState1: nullptr);
+    if (ppBlendState)
+      *ppBlendState = pBlendState1;
     return hr;
   }
 
@@ -417,8 +450,9 @@ public:
     desc.AntialiasedLineEnable = pRasterizerDesc->AntialiasedLineEnable;
     desc.ForcedSampleCount = 0;
     desc.ConservativeRaster = D3D11_CONSERVATIVE_RASTERIZATION_MODE_OFF;
-    auto hr = CreateRasterizerState2(&desc, &pRasterizerState);
-    *ppRasterizerState = pRasterizerState;
+    auto hr = CreateRasterizerState2(&desc, ppRasterizerState ? &pRasterizerState: nullptr);
+    if (ppRasterizerState)
+      *ppRasterizerState = pRasterizerState;
     return hr;
   }
 
@@ -458,7 +492,8 @@ public:
       ID3D11DeviceContext **ppDeferredContext) override{
     ID3D11DeviceContext3 *ppDeferredContext3;
     HRESULT hr = CreateDeferredContext3(ContextFlags, &ppDeferredContext3);
-    *ppDeferredContext = static_cast<ID3D11DeviceContext *>(ppDeferredContext3);
+    if (hr == S_OK)
+      *ppDeferredContext = static_cast<ID3D11DeviceContext *>(ppDeferredContext3);
     return hr;
   }
 
@@ -681,6 +716,14 @@ public:
 
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *pDataSize,
                                            void *pData) override {
+    if (guid == DXMT_GUID_RATE_MAP_SCENE_SIZES) {
+      if (!pDataSize) return E_INVALIDARG;
+      if (!pData) { *pDataSize = sizeof(DXMT_RATE_MAP_SCENE_SIZES); return S_OK; }
+      if (*pDataSize < sizeof(DXMT_RATE_MAP_SCENE_SIZES)) return DXGI_ERROR_MORE_DATA;
+      rateMapSceneSizes(static_cast<DXMT_RATE_MAP_SCENE_SIZES *>(pData));
+      *pDataSize = sizeof(DXMT_RATE_MAP_SCENE_SIZES);
+      return S_OK;
+    }
     return container_->GetPrivateData(guid, pDataSize, pData);
   }
 
@@ -730,7 +773,8 @@ public:
       ID3D11DeviceContext1 **ppDeferredContext) override{
     ID3D11DeviceContext3 *ppDeferredContext3;
     HRESULT hr = CreateDeferredContext3(ContextFlags, &ppDeferredContext3);
-    *ppDeferredContext = static_cast<ID3D11DeviceContext1 *>(ppDeferredContext3);
+    if (hr == S_OK)
+      *ppDeferredContext = static_cast<ID3D11DeviceContext1 *>(ppDeferredContext3);
     return hr;
   }
 
@@ -758,8 +802,9 @@ public:
     desc.AntialiasedLineEnable = pRasterizerDesc->AntialiasedLineEnable;
     desc.ForcedSampleCount = pRasterizerDesc->ForcedSampleCount;
     desc.ConservativeRaster = D3D11_CONSERVATIVE_RASTERIZATION_MODE_OFF;
-    auto hr = CreateRasterizerState2(&desc, &pRasterizerState);
-    *ppRasterizerState = pRasterizerState;
+    auto hr = CreateRasterizerState2(&desc, ppRasterizerState ? &pRasterizerState: nullptr);
+    if (ppRasterizerState)
+      *ppRasterizerState = pRasterizerState;
     return hr;
   }
 
@@ -799,7 +844,8 @@ public:
   CreateDeferredContext2(UINT ContextFlags, ID3D11DeviceContext2 **ppDeferredContext) override {
     ID3D11DeviceContext3 *ppDeferredContext3;
     HRESULT hr = CreateDeferredContext3(ContextFlags, &ppDeferredContext3);
-    *ppDeferredContext = static_cast<ID3D11DeviceContext2 *>(ppDeferredContext3);
+    if (hr == S_OK)
+      *ppDeferredContext = static_cast<ID3D11DeviceContext2 *>(ppDeferredContext3);
     return hr;
   }
 
@@ -996,6 +1042,8 @@ public:
 
   HRESULT STDMETHODCALLTYPE CreateDeferredContext3(
     UINT ContextFlags, ID3D11DeviceContext3 **ppDeferredContext) override {
+    if (feature_flags_ & D3D11_CREATE_DEVICE_SINGLETHREADED)
+      return DXGI_ERROR_INVALID_CALL;
     *ppDeferredContext = std::move(dxmt::CreateDeferredContext(this, ContextFlags));
     return S_OK;
   }
@@ -1190,6 +1238,9 @@ public:
     }
 
     if (riid == __uuidof(ID3D10Device) || riid == __uuidof(ID3D10Device1)) {
+      if (!(d3d11_device_.feature_flags_ & 0x80000000)) {
+        return E_NOINTERFACE;
+      }
       *ppvObject = ref_and_cast<ID3D10Device>(d3d11_device_.d3d10_.get());
       return S_OK;
     }
@@ -1201,6 +1252,19 @@ public:
 
     if (riid == __uuidof(IMTLD3D11DeviceExt)) {
       *ppvObject = ref_and_cast<IMTLD3D11DeviceExt>(&d3d11_device_);
+      return S_OK;
+    }
+
+    if (riid == DXMT_IID_NATIVE_DEVICE2) {
+      *ppvObject = ref_and_cast<IDXMTNativeDevice2>(&d3d11_device_);
+      return S_OK;
+    }
+    if (riid == DXMT_IID_NATIVE_DEVICE3) {
+      *ppvObject = ref_and_cast<IDXMTNativeDevice3>(&d3d11_device_);
+      return S_OK;
+    }
+    if (riid == DXMT_IID_NATIVE_DEVICE4) {
+      *ppvObject = ref_and_cast<IDXMTNativeDevice4>(&d3d11_device_);
       return S_OK;
     }
 

@@ -30,6 +30,8 @@
 #include "dxmt_resource_initializer.hpp"
 #include "dxmt_ring_bump_allocator.hpp"
 #include "dxmt_statistics.hpp"
+#include "dxmt_ownership_diagnostics.hpp"
+#include <memory>
 #include "log/log.hpp"
 #include "thread.hpp"
 #include "util_cpu_fence.hpp"
@@ -92,6 +94,9 @@ constexpr uint32_t kCommandChunkCount = 32;
 
 class CommandQueue;
 
+// encode thread, before a chunk's commands: see CommandQueue::applyPixelFormatViewUpgrades
+void ApplyPixelFormatViewUpgrades(CommandQueue *queue, ArgumentEncodingContext &enc);
+
 class CommandChunk {
 public:
   CommandChunk(const CommandChunk &) = delete; // delete copy constructor
@@ -111,6 +116,9 @@ public:
       chunk_id,
       frame_
     );
+    enc.tbdr_audit={};
+    enc.tbdr_audit.active=tbdrAuditSelected(frame_,chunk_id);
+    ApplyPixelFormatViewUpgrades(queue, enc);
     auto& statistics = enc.currentFrameStatistics();
     auto t0 = clock::now();
     list_enc.execute(enc);
@@ -120,8 +128,14 @@ public:
     auto t2 = clock::now();
     statistics.encode_prepare_interval += (t1 - t0);
     statistics.encode_flush_interval += (t2 - t1);
+    audit=enc.tbdr_audit;
+    if(audit.active){
+      audit.prepare_ms=std::chrono::duration<double,std::milli>(t1-t0).count();
+      audit.encode_ms=std::chrono::duration<double,std::milli>(t2-t1).count();
+    }
   };
 
+  TBDRAuditStats audit;
   uint64_t chunk_id;
   uint64_t chunk_event_id;
   uint64_t frame_;
@@ -206,6 +220,22 @@ public:
 
   ~CommandQueue();
 
+  // On-demand PixelFormatView (see Texture::setPixelFormatViewUpgradeQueue): textures whose next
+  // chunk must first be copied into an allocation with the usage.
+  void
+  requestPixelFormatViewUpgrade(Texture *texture) {
+    std::lock_guard<dxmt::mutex> lock(pfv_upgrade_mutex_);
+    pfv_upgrade_pending_.push_back(texture);
+  }
+  // encode thread, before a chunk's commands
+  void applyPixelFormatViewUpgrades(ArgumentEncodingContext &enc);
+
+private:
+  dxmt::mutex pfv_upgrade_mutex_;
+  std::vector<Rc<Texture>> pfv_upgrade_pending_;
+
+public:
+
   CommandChunk *
   CurrentChunk() {
     auto id = ready_for_encode.load(std::memory_order_relaxed);
@@ -249,6 +279,8 @@ public:
   */
   void CommitCurrentChunk();
 
+  std::shared_ptr<OwnershipWaitDiagnostics> ownership_diagnostics;
+
   uint64_t CurrentFrameSeq() {
     return frame_count + 1;
   }
@@ -265,7 +297,10 @@ public:
     // After present N-th frame (N starts from 1), wait for (N - max_latency)-th frame to finish rendering 
     if (likely(frame_count > max_latency_)) {
       auto t0 = clock::now();
-      frame_latency_fence_.wait(frame_count - max_latency_);
+      {
+        OwnershipWaitDiagnostics::Scope timing(ownership_diagnostics.get(), OwnershipWaitDiagnostics::FrameLatency);
+        frame_latency_fence_.wait(frame_count - max_latency_);
+      }
       auto t1 = clock::now();
       statistics.at(frame_count).present_latency_interval += (t1 - t0);
     }
@@ -278,6 +313,7 @@ public:
 
   void
   WaitCPUFence(uint64_t seq) {
+    OwnershipWaitDiagnostics::Scope timing(ownership_diagnostics.get(), OwnershipWaitDiagnostics::CPUFence);
     cpu_coherent.wait(seq);
   };
 

@@ -28,6 +28,8 @@
 #include "dxmt_native_interop.h"
 #include "util_win32_compat.h"
 
+#include "util_env.hpp"
+
 namespace dxmt {
 
 #pragma region DeviceTexture
@@ -301,6 +303,7 @@ public:
     }
 
     *pSharedHandle = reinterpret_cast<HANDLE>(global_kmt_);
+    DEBUG("share: GetSharedHandle ", tag_texture::debug_name, " -> 0x", str::format(std::hex, global_kmt_));
     return S_OK;
   }
 
@@ -308,51 +311,74 @@ public:
   CreateSharedHandle(const SECURITY_ATTRIBUTES *Attributes, DWORD Access, const WCHAR *pName, HANDLE *pNTHandle)
       override {
     InitReturnPtr(pNTHandle);
-    if (!local_kmt_)
-      return E_INVALIDARG;
+    HRESULT hr = CreateSharedResourceNtHandle(local_kmt_, Attributes, Access, pName, pNTHandle);
+    DEBUG("share: CreateSharedHandle ", tag_texture::debug_name, " global 0x", str::format(std::hex, global_kmt_), " -> ",
+          pNTHandle ? *pNTHandle : nullptr);
+    return hr;
+  }
 
-    OBJECT_ATTRIBUTES attr = {};
-    attr.Length = sizeof(attr);
-    attr.SecurityDescriptor = const_cast<SECURITY_ATTRIBUTES*>(Attributes);
-
-    WCHAR buffer[MAX_PATH];
-    UNICODE_STRING name_str;
-    if (pName) {
-      DWORD session, len, name_len = wcslen(pName);
-
-      ProcessIdToSessionId(GetCurrentProcessId(), &session);
-      len = swprintf(buffer, ARRAYSIZE(buffer), L"\\Sessions\\%u\\BaseNamedObjects\\", session);
-      memcpy(buffer + len, pName, (name_len + 1) * sizeof(WCHAR));
-      name_str.MaximumLength = name_str.Length = (len + name_len) * sizeof(WCHAR);
-      name_str.MaximumLength += sizeof(WCHAR);
-      name_str.Buffer = buffer;
-
-      attr.ObjectName = &name_str;
-      attr.Attributes = OBJ_CASE_INSENSITIVE;
+  /* Publish this texture's existing Metal storage for other processes, as
+   * creation with D3D11_RESOURCE_MISC_SHARED would. See IDXMTNativeDevice3. */
+  HRESULT
+  ExportShared(HANDLE *pSharedHandle) {
+    if (global_kmt_) {
+      *pSharedHandle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(global_kmt_));
+      return S_OK;
     }
-
-    if (D3DKMTShareObjects(1, &local_kmt_, &attr, Access, pNTHandle)) {
-      ERR("DeviceTexture: Failed to create shared handle");
+    if (this->desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
+                                D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))
+      return E_INVALIDARG; // created shared: use GetSharedHandle/CreateSharedHandle
+    if (!(this->m_parent->GetLocalD3DKMT() & 0xc0000000)) {
+      ERR("ExportShared: Invalid device handle");
       return E_FAIL;
     }
+    TextureAllocation *allocation = this->texture_->current();
+    mach_port_t mach_port = allocation ? MTLTexture_createSharedMachPort(allocation->texture().handle) : 0;
+    if (!mach_port) {
+      WARN("ExportShared: texture storage is not shareable");
+      return DXGI_ERROR_UNSUPPORTED;
+    }
+    SharedResourceData runtimeData = {};
+    MakeUniqueSharedName(runtimeData.mach_port_name);
+    if (!WMTBootstrapRegister(runtimeData.mach_port_name, mach_port)) {
+      ERR("ExportShared: Failed to register mach port");
+      return E_FAIL;
+    }
+    typename tag_texture::DESC1 shared_desc = this->desc;
+    shared_desc.MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
+    runtimeData.dimension = tag_texture::dimension;
+    memcpy(&runtimeData.desc, &shared_desc, sizeof(shared_desc));
 
+    D3DKMT_CREATEALLOCATION create = {};
+    create.hDevice = this->m_parent->GetLocalD3DKMT();
+    create.pPrivateRuntimeData = &runtimeData;
+    create.PrivateRuntimeDataSize = sizeof(runtimeData);
+    create.Flags.StandardAllocation = 1;
+    create.NumAllocations = 1;
+    D3DDDI_ALLOCATIONINFO2 allocationInfo = {};
+    create.pAllocationInfo2 = &allocationInfo;
+    D3DKMT_CREATESTANDARDALLOCATION standardAllocation = {};
+    create.pStandardAllocation = &standardAllocation;
+    standardAllocation.Type = D3DKMT_STANDARDALLOCATIONTYPE_EXISTINGHEAP;
+    create.Flags.ExistingSysMem = 1;
+    D3DDDI_ALLOCATIONINFO systemMem;
+    allocationInfo.pSystemMem = &systemMem;
+    create.Flags.CreateResource = 1;
+    create.Flags.CreateShared = 1;
+    if (D3DKMTCreateAllocation2(&create)) {
+      ERR("ExportShared: Failed to create D3DKMT resource");
+      return E_FAIL;
+    }
+    local_kmt_ = create.hResource;
+    global_kmt_ = create.hGlobalShare;
+    this->desc.MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
+    *pSharedHandle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(global_kmt_));
     return S_OK;
   }
 
   void SetMinLOD(float MinLod) override { min_lod = MinLod; }
 
   float GetMinLOD() override { return min_lod; }
-};
-
-struct SharedResourceData {
-  char mach_port_name[DXMT_NATIVE_SHARE_NAME_SIZE];
-  D3D11_RESOURCE_DIMENSION dimension;
-  union {
-    D3D11_TEXTURE1D_DESC desc1d;
-    D3D11_TEXTURE2D_DESC1 desc2d;
-    D3D11_TEXTURE3D_DESC1 desc3d;
-  } desc;
-  D3DKMT_HANDLE mutex_handle;
 };
 
 template <typename tag>
@@ -367,10 +393,30 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
   }
   bool single_subresource = info.mipmap_level_count == 1 && info.array_length == 1 &&
                             !(finalDesc.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE);
-  auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice()));
 
   MTL_DXGI_FORMAT_DESC format_desc;
   MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format_desc);
+
+  // Typeless textures get PixelFormatView usage so they can be viewed in any format of their
+  // family, but the usage stops Apple GPUs compressing them, which costs bandwidth on every
+  // render target and resolve. Most are only ever viewed in their storage format or its sRGB
+  // twin, so leave the usage off and add it when a view first needs it (Texture::createView).
+  // Only for GPU-only textures that are not shared and not depth/stencil (plane views).
+  // DXMT_PIXEL_FORMAT_VIEW=always keeps the usage from the start.
+  static const bool pfv_always = env::getEnvVar("DXMT_PIXEL_FORMAT_VIEW") == "always";
+  auto shared_misc =
+      D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+  bool pfv_on_demand = !pfv_always && (info.usage & WMTTextureUsagePixelFormatView) &&
+                       (format_desc.Flag & MTL_DXGI_FORMAT_TYPELESS) &&
+                       !(format_desc.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)) &&
+                       !finalDesc.CPUAccessFlags && !(finalDesc.MiscFlags & shared_misc) &&
+                       !(finalDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL) &&
+                       (finalDesc.Usage == D3D11_USAGE_DEFAULT || finalDesc.Usage == D3D11_USAGE_IMMUTABLE);
+  if (pfv_on_demand)
+    info.usage = (WMTTextureUsage)(info.usage & ~WMTTextureUsagePixelFormatView);
+  auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice()));
+  if (pfv_on_demand)
+    texture->setPixelFormatViewUpgradeQueue(&pDevice->GetDXMTDevice().queue());
 
   auto &initializer = pDevice->GetDXMTDevice().queue().initializer;
 
@@ -451,6 +497,10 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
       return E_FAIL;
     }
 
+    DEBUG("share: created ", tag::debug_name, " ", info.width, "x", info.height, " format ", finalDesc.Format,
+          " bind 0x", str::format(std::hex, finalDesc.BindFlags), " misc 0x", str::format(std::hex, finalDesc.MiscFlags),
+          " global 0x", str::format(std::hex, create.hGlobalShare), " mutex 0x",
+          str::format(std::hex, runtimeData.mutex_handle), " initial data ", pInitialData != nullptr);
     initialize(std::move(allocation));
     *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
         ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), create.hResource,
@@ -515,26 +565,76 @@ CreateDeviceTexture3D(MTLD3D11Device *pDevice,
 template <typename tag>
 HRESULT
 ImportSharedTextureInternal(
-    MTLD3D11Device *pDevice, const typename tag::DESC1 *pDescUnchecked, mach_port_t MachPort, 
-    D3DKMT_HANDLE hSharedKeyedMutex, REFIID riid, void **ppTexture
+    MTLD3D11Device *pDevice, const typename tag::DESC1 *pDescUnchecked, mach_port_t MachPort,
+    D3DKMT_HANDLE hSharedKeyedMutex, D3DKMT_HANDLE hLocal, D3DKMT_HANDLE hGlobal, REFIID riid, void **ppTexture
 ) {
   WMTTextureInfo info;
   typename tag::DESC1 finalDesc;
-  if (FAILED(CreateMTLTextureDescriptor(pDevice, pDescUnchecked, &finalDesc, &info)))
+  if (FAILED(CreateMTLTextureDescriptor(pDevice, pDescUnchecked, &finalDesc, &info))) {
+    DestroySharedResourceHandle(pDevice, hLocal);
     return E_INVALIDARG;
+  }
 
   auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice()));
   auto allocation = texture->import(MachPort);
-  if (!allocation)
+  if (!allocation) {
+    DestroySharedResourceHandle(pDevice, hLocal);
     return E_FAIL;
+  }
   texture->rename(std::move(allocation));
 
   Rc<KeyedMutex> keyed_mutex;
   if (hSharedKeyedMutex & 0xc0000000)
     keyed_mutex = KeyedMutex::import(pDevice->GetMTLDevice(), hSharedKeyedMutex);
 
-  Com<DeviceTexture<tag>> device_texture = (ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), std::move(keyed_mutex), pDevice)));
-  return device_texture->QueryInterface(riid, ppTexture);
+  DEBUG("share: imported ", tag::debug_name, " ", info.width, "x", info.height, " format ", finalDesc.Format,
+        " bind 0x", str::format(std::hex, finalDesc.BindFlags), " misc 0x", str::format(std::hex, finalDesc.MiscFlags),
+        " global 0x", str::format(std::hex, hGlobal), " mutex 0x", str::format(std::hex, hSharedKeyedMutex),
+        " as ", str::format(riid));
+  Com<DeviceTexture<tag>> device_texture =
+      ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), hLocal, hGlobal, std::move(keyed_mutex), pDevice));
+  HRESULT hr = device_texture->QueryInterface(riid, ppTexture);
+  if (FAILED(hr))
+    WARN("ImportSharedTexture: no interface ", str::format(riid));
+  return hr;
+}
+
+/*
+ * Finish importing a D3DKMT shared resource. Ownership of the opened local
+ * handle (hLocal) passes to the importer, and then to the imported resource,
+ * which keeps the shared object alive for as long as it exists, as on Windows.
+ */
+static HRESULT
+ImportSharedResource(
+    MTLD3D11Device *pDevice, SharedResourceData &runtimeData, D3DKMT_HANDLE hLocal, D3DKMT_HANDLE hGlobal,
+    REFIID riid, void **ppResource
+) {
+  mach_port_t mach_port;
+  if (!WMTBootstrapLookUp(runtimeData.mach_port_name, &mach_port)) {
+    ERR("ImportSharedResource: Failed to look up mach port");
+    DestroySharedResourceHandle(pDevice, hLocal);
+    return E_INVALIDARG;
+  }
+  switch (runtimeData.dimension) {
+  case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+    return ImportSharedTextureInternal<tag_texture_1d>(
+        pDevice, &runtimeData.desc.desc1d, mach_port, runtimeData.mutex_handle, hLocal, hGlobal, riid, ppResource
+    );
+  case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
+    return ImportSharedTextureInternal<tag_texture_2d>(
+        pDevice, &runtimeData.desc.desc2d, mach_port, runtimeData.mutex_handle, hLocal, hGlobal, riid, ppResource
+    );
+  case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
+    return ImportSharedTextureInternal<tag_texture_3d>(
+        pDevice, &runtimeData.desc.desc3d, mach_port, runtimeData.mutex_handle, hLocal, hGlobal, riid, ppResource
+    );
+  case D3D11_RESOURCE_DIMENSION_BUFFER:
+    return ImportSharedBuffer(pDevice, &runtimeData.desc.desc_buffer, mach_port, hLocal, hGlobal, riid, ppResource);
+  default:
+    ERR("ImportSharedResource: Unsupported resource dimension");
+    DestroySharedResourceHandle(pDevice, hLocal);
+    return E_INVALIDARG;
+  }
 }
 
 HRESULT
@@ -557,8 +657,9 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
   query.pPrivateRuntimeData = &runtimeData;
   query.PrivateRuntimeDataSize = sizeof(runtimeData);
 
-  if (D3DKMTQueryResourceInfo(&query)) {
-    WARN("ImportSharedTexture: Failed to query resource: ", hResource);
+  if (NTSTATUS status = D3DKMTQueryResourceInfo(&query)) {
+    WARN("ImportSharedTexture: Failed to query resource: ", hResource, " device: ", query.hDevice, " status: ",
+         str::format(std::hex, status));
     return E_INVALIDARG;
   }
 
@@ -581,35 +682,32 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
     return E_INVALIDARG;
   }
 
-  D3DKMT_DESTROYALLOCATION destroy = {};
-  destroy.hDevice = pDevice->GetLocalD3DKMT();
-  destroy.hResource = open.hResource;
-  D3DKMTDestroyAllocation(&destroy);
+  return ImportSharedResource(
+      pDevice, runtimeData, open.hResource, static_cast<D3DKMT_HANDLE>(reinterpret_cast<uintptr_t>(hResource)), riid,
+      ppTexture
+  );
+}
 
-  mach_port_t mach_port;
-  if (!WMTBootstrapLookUp(runtimeData.mach_port_name, &mach_port)) {
-    ERR("ImportSharedTexture: Failed to look up mach port");
+HRESULT
+ExportSharedTexture(MTLD3D11Device *pDevice, ID3D11Texture2D *pTexture, HANDLE *pHandle) {
+  if (!pHandle)
+    return E_POINTER;
+  *pHandle = nullptr;
+  if (!pTexture)
     return E_INVALIDARG;
-  }
-
-  switch (runtimeData.dimension)
-  {
-  case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
-    return ImportSharedTextureInternal<tag_texture_1d>(
-        pDevice, &runtimeData.desc.desc1d, mach_port, runtimeData.mutex_handle, riid, ppTexture
-    );
-  case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
-    return ImportSharedTextureInternal<tag_texture_2d>(
-        pDevice, &runtimeData.desc.desc2d, mach_port, runtimeData.mutex_handle, riid, ppTexture
-    );
-  case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
-    return ImportSharedTextureInternal<tag_texture_3d>(
-        pDevice, &runtimeData.desc.desc3d, mach_port, runtimeData.mutex_handle, riid, ppTexture
-    );
-  default:
-    ERR("ImportSharedTexture: Unsupported resource dimension");
+  Com<ID3D11Device> owner;
+  pTexture->GetDevice(&owner);
+  Com<ID3D11Device> self;
+  pDevice->QueryInterface(__uuidof(ID3D11Device), reinterpret_cast<void **>(&self));
+  D3D11_TEXTURE2D_DESC desc;
+  pTexture->GetDesc(&desc);
+  // Only DEFAULT textures are DeviceTexture objects.
+  if (owner.ptr() != self.ptr() || desc.Usage != D3D11_USAGE_DEFAULT)
     return E_INVALIDARG;
-  }
+  // DXMT hands out its resources' D3D11 interfaces as reinterpreted
+  // D3D11ResourceCommon pointers (see CreateDeviceTextureInternal).
+  auto *texture = static_cast<DeviceTexture<tag_texture_2d> *>(reinterpret_cast<D3D11ResourceCommon *>(pTexture));
+  return texture->ExportShared(pHandle);
 }
 
 HRESULT
@@ -639,6 +737,46 @@ ImportNativeSharedTexture(MTLD3D11Device *device, const char *name,
   auto texture = Rc<Texture>(new Texture(info, device->GetMTLDevice()));
   auto allocation = texture->importNative(name);
   if (!allocation) return E_INVALIDARG;
+  texture->rename(std::move(allocation));
+  Com<DeviceTexture<tag_texture_2d>> resource = ref(new DeviceTexture<tag_texture_2d>(
+      &final_desc, std::move(texture), device));
+  return resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(out));
+}
+
+HRESULT
+ImportNativeTextureObject(MTLD3D11Device *device, uint64_t object,
+                          const D3D11_TEXTURE2D_DESC *desc, ID3D11Texture2D **out) {
+  if (!out) return E_POINTER;
+  *out = nullptr;
+  static const bool attachment_probe=env::getEnvVar("DXMT_RATE_MAP_ATTACHMENT_PROBE")=="1";
+  const bool probe_texture=attachment_probe && desc && desc->ArraySize==1 &&
+      (desc->SampleDesc.Count==2 || desc->SampleDesc.Count==4) &&
+      (desc->Format==DXGI_FORMAT_R8G8B8A8_UNORM || desc->Format==DXGI_FORMAT_R32_TYPELESS);
+  const UINT allowed_bind=D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE |
+      (probe_texture ? D3D11_BIND_DEPTH_STENCIL : 0);
+  if (!object || !desc ||
+      desc->Usage != D3D11_USAGE_DEFAULT || desc->CPUAccessFlags || desc->MiscFlags ||
+      desc->MipLevels != 1 || (desc->SampleDesc.Count != 1 && !probe_texture) || desc->SampleDesc.Quality ||
+      !desc->Width || !desc->Height || !desc->ArraySize || !desc->BindFlags ||
+      (desc->BindFlags & ~allowed_bind))
+    return E_INVALIDARG;
+  D3D11_TEXTURE2D_DESC1 requested = {};
+  requested.Width = desc->Width;
+  requested.Height = desc->Height;
+  requested.MipLevels = desc->MipLevels;
+  requested.ArraySize = desc->ArraySize;
+  requested.Format = desc->Format;
+  requested.SampleDesc = desc->SampleDesc;
+  requested.Usage = desc->Usage;
+  requested.BindFlags = desc->BindFlags;
+  requested.TextureLayout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
+  D3D11_TEXTURE2D_DESC1 final_desc;
+  WMTTextureInfo info;
+  if (FAILED(CreateMTLTextureDescriptor(device, &requested, &final_desc, &info))) return E_INVALIDARG;
+  auto texture = Rc<Texture>(new Texture(info, device->GetMTLDevice()));
+  auto allocation = texture->importNativeObject(object);
+  if (!allocation) return E_INVALIDARG;
+  texture->external_storage = true;
   texture->rename(std::move(allocation));
   Com<DeviceTexture<tag_texture_2d>> resource = ref(new DeviceTexture<tag_texture_2d>(
       &final_desc, std::move(texture), device));
@@ -693,11 +831,6 @@ ImportSharedTextureFromNtHandle(MTLD3D11Device *pDevice, HANDLE hResource, REFII
     return E_INVALIDARG;
   }
 
-  D3DKMT_DESTROYALLOCATION destroy = {};
-  destroy.hDevice = pDevice->GetLocalD3DKMT();
-  destroy.hResource = open.hResource;
-  D3DKMTDestroyAllocation(&destroy);
-
   if (open.hSyncObject) {
     WARN(str::format("ImportSharedTextureFromNtHandle: Ignoring bundled sync object"));
     D3DKMT_DESTROYSYNCHRONIZATIONOBJECT destroySync = {};
@@ -711,30 +844,8 @@ ImportSharedTextureFromNtHandle(MTLD3D11Device *pDevice, HANDLE hResource, REFII
     D3DKMTDestroyKeyedMutex(&destroyMutex);
   }
 
-  mach_port_t mach_port;
-  if (!WMTBootstrapLookUp(runtimeData.mach_port_name, &mach_port)) {
-    ERR("ImportSharedTexture: Failed to look up mach port");
-    return E_INVALIDARG;
-  }
-
-  switch (runtimeData.dimension)
-  {
-  case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
-    return ImportSharedTextureInternal<tag_texture_1d>(
-        pDevice, &runtimeData.desc.desc1d, mach_port, runtimeData.mutex_handle, riid, ppTexture
-    );
-  case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
-    return ImportSharedTextureInternal<tag_texture_2d>(
-        pDevice, &runtimeData.desc.desc2d, mach_port, runtimeData.mutex_handle, riid, ppTexture
-    );
-  case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
-    return ImportSharedTextureInternal<tag_texture_3d>(
-        pDevice, &runtimeData.desc.desc3d, mach_port, runtimeData.mutex_handle, riid, ppTexture
-    );
-  default:
-    ERR("ImportSharedTexture: Unsupported resource dimension");
-    return E_INVALIDARG;
-  }
+  DEBUG("share: OpenSharedResource1 ", hResource);
+  return ImportSharedResource(pDevice, runtimeData, open.hResource, 0, riid, ppTexture);
 }
 
 HRESULT

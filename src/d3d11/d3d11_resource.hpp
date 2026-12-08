@@ -8,7 +8,9 @@
 #include "com/com_pointer.hpp"
 #include "com/com_guid.hpp"
 #include "d3d11_view.hpp"
+#include "d3d11_surface.hpp"
 #include "dxgi_resource.hpp"
+#include "dxmt_native_interop.h"
 #include "log/log.hpp"
 #include "../d3d10/d3d10_buffer.hpp"
 #include "../d3d10/d3d10_texture.hpp"
@@ -129,6 +131,7 @@ struct D3D11ResourceCommon : ID3D11Resource {
   virtual HRESULT GetSharedHandle(HANDLE *pSharedHandle) = 0;
   virtual HRESULT
   CreateSharedHandle(const SECURITY_ATTRIBUTES *Attributes, DWORD Access, const WCHAR *pName, HANDLE *pNTHandle) = 0;
+  virtual HRESULT CreateSubresourceSurface(UINT Index, IDXGISurface2 **ppSurface) = 0;
 
   virtual Rc<StagingResource> staging(UINT Subresource) = 0;
   virtual Rc<DynamicBuffer> dynamicBuffer(UINT *pBufferLength, UINT *pBindFlags) = 0;
@@ -193,8 +196,8 @@ public:
       desc(desc),
       dxgi_resource(this),
       keyed_mutex(this, device->GetImmediateContextPrivate()),
-      d3d10(reinterpret_cast<tag::COM *>(this), device->GetImmediateContextPrivate()) {
-    // D3D11ResourceCommonß::bind_flags_
+      d3d10(reinterpret_cast<tag::COM *>(this), device->GetImmediateContextPrivate()),
+      dxgi_surface(this) {
     this->bind_flags_ = desc.BindFlags;
   }
 
@@ -230,9 +233,15 @@ public:
       return S_OK;
     }
 
-    if (riid == __uuidof(ID3D10DeviceChild) ||
-        riid == __uuidof(ID3D10Resource) ||
-        riid == __uuidof(typename tag::D3D10)) {
+    /**
+    Only resources of a device created through D3D10 expose the D3D10 interfaces, as on Windows, where a D3D11
+    resource refuses them. SteamVR's client classifies a submitted DirectX texture as D3D10 when it answers
+    ID3D10Texture2D, and then never measures the application's GPU time.
+    */
+    if ((riid == __uuidof(ID3D10DeviceChild) ||
+         riid == __uuidof(ID3D10Resource) ||
+         riid == __uuidof(typename tag::D3D10)) &&
+        this->m_parent->GetDirectXVersion() == 10) {
       *ppvObject = ref_and_cast<typename tag::D3D10>(&d3d10);
       return S_OK;
     }
@@ -243,7 +252,17 @@ public:
       *ppvObject = ref(&dxgi_resource);
       return S_OK;
     }
-  
+
+    if ((riid == __uuidof(IDXGISurface) || riid == __uuidof(IDXGISurface1) || riid == __uuidof(IDXGISurface2))) {
+      if constexpr (tag::dimension == D3D11_RESOURCE_DIMENSION_TEXTURE1D ||
+                    tag::dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+        if (this->desc.ArraySize * this->desc.MipLevels == 1) {
+          *ppvObject = ref(&dxgi_surface);
+          return S_OK;
+        }
+      }
+    }
+
     if (riid == __uuidof(IDXGIKeyedMutex)) {
       if (!(this->desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))
         return E_NOINTERFACE;
@@ -316,12 +335,16 @@ public:
       override {
     return E_INVALIDARG;
   }
+  virtual HRESULT CreateSubresourceSurface(UINT Index, IDXGISurface2 **ppSurface) override {
+    return DXGI_ERROR_INVALID_CALL;
+  }
 
 protected:
   tag::DESC1 desc;
   MTLDXGIResource<TResourceBase<tag, Base...>> dxgi_resource;
   MTLDXGIKeyedMutex<TResourceBase<tag, Base...>, IMTLD3D11DeviceContext> keyed_mutex;
   tag::D3D10_IMPL d3d10;
+  D3D11DXGISurface dxgi_surface;
 };
 
 template <typename RESOURCE_IMPL_ = ID3D11Resource,
@@ -468,6 +491,19 @@ protected:
 
 #pragma region Resource Factory
 
+/* Private runtime data of a DXMT D3DKMT shared resource (texture or buffer). */
+struct SharedResourceData {
+  char mach_port_name[DXMT_NATIVE_SHARE_NAME_SIZE];
+  D3D11_RESOURCE_DIMENSION dimension;
+  union {
+    D3D11_TEXTURE1D_DESC desc1d;
+    D3D11_TEXTURE2D_DESC1 desc2d;
+    D3D11_TEXTURE3D_DESC1 desc3d;
+    D3D11_BUFFER_DESC desc_buffer;
+  } desc;
+  D3DKMT_HANDLE mutex_handle;
+};
+
 inline void MakeUniqueSharedName(char (&out)[54]) {
     std::random_device rd;
     std::mt19937_64 gen(rd());
@@ -519,7 +555,12 @@ HRESULT CreateDeviceTexture3D(MTLD3D11Device *pDevice,
                               const D3D11_SUBRESOURCE_DATA *pInitialData,
                               ID3D11Texture3D1 **ppTexture);
 
+HRESULT ImportNativeTextureObject(MTLD3D11Device *device, uint64_t object,
+    const D3D11_TEXTURE2D_DESC *desc, ID3D11Texture2D **out);
+
 HRESULT ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void **ppTexture);
+
+HRESULT ExportSharedTexture(MTLD3D11Device *pDevice, ID3D11Texture2D *pTexture, HANDLE *pHandle);
 
 HRESULT ImportNativeSharedTexture(MTLD3D11Device *device, const char *name,
                                  const D3D11_TEXTURE2D_DESC *desc, ID3D11Texture2D **texture);
@@ -529,6 +570,55 @@ HRESULT ImportSharedTextureFromNtHandle(MTLD3D11Device *pDevice, HANDLE hResourc
 HRESULT ImportSharedTextureByName(
     MTLD3D11Device *pDevice, LPCWSTR lpName, DWORD dwDesiredAccess, REFIID riid, void **ppTexture
 );
+
+/* D3DKMTShareObjects on a local shared-resource handle, with an optional session-local name. */
+inline HRESULT
+CreateSharedResourceNtHandle(
+    D3DKMT_HANDLE local_kmt, const SECURITY_ATTRIBUTES *Attributes, DWORD Access, const WCHAR *pName,
+    HANDLE *pNTHandle
+) {
+  if (!local_kmt)
+    return E_INVALIDARG;
+
+  OBJECT_ATTRIBUTES attr = {};
+  attr.Length = sizeof(attr);
+  attr.SecurityDescriptor = const_cast<SECURITY_ATTRIBUTES *>(Attributes);
+
+  WCHAR buffer[MAX_PATH];
+  UNICODE_STRING name_str;
+  if (pName) {
+    DWORD session, len, name_len = wcslen(pName);
+
+    ProcessIdToSessionId(GetCurrentProcessId(), &session);
+    len = swprintf(buffer, ARRAYSIZE(buffer), L"\\Sessions\\%u\\BaseNamedObjects\\", session);
+    memcpy(buffer + len, pName, (name_len + 1) * sizeof(WCHAR));
+    name_str.MaximumLength = name_str.Length = (len + name_len) * sizeof(WCHAR);
+    name_str.MaximumLength += sizeof(WCHAR);
+    name_str.Buffer = buffer;
+
+    attr.ObjectName = &name_str;
+    attr.Attributes = OBJ_CASE_INSENSITIVE;
+  }
+
+  if (D3DKMTShareObjects(1, &local_kmt, &attr, Access, pNTHandle)) {
+    ERR("CreateSharedHandle: Failed to create shared handle");
+    return E_FAIL;
+  }
+  return S_OK;
+}
+
+inline void
+DestroySharedResourceHandle(MTLD3D11Device *pDevice, D3DKMT_HANDLE hLocal) {
+  if (!hLocal)
+    return;
+  D3DKMT_DESTROYALLOCATION destroy = {};
+  destroy.hDevice = pDevice->GetLocalD3DKMT();
+  destroy.hResource = hLocal;
+  D3DKMTDestroyAllocation(&destroy);
+}
+
+HRESULT ImportSharedBuffer(MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc, mach_port_t MachPort,
+                           D3DKMT_HANDLE hLocal, D3DKMT_HANDLE hGlobal, REFIID riid, void **ppBuffer);
 
 HRESULT
 CreateBuffer(MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc,

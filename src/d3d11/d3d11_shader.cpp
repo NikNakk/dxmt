@@ -5,6 +5,7 @@
 #include "d3d11_input_layout.hpp"
 #include "sha1/sha1_util.hpp"
 #include <mutex>
+#include "util_env.hpp"
 
 namespace dxmt {
 
@@ -14,6 +15,27 @@ getGlobalShaderFlag() {
   static std::once_flag get_shader_flag_once;
   std::call_once(get_shader_flag_once, []() {
     shader_flag = {};
+    if (env::getEnvVar("DXMT_RATE_MAP_POSITION")=="1") {
+      unsigned rate_map_mask = 3;
+      const auto diagnostic_mask = env::getEnvVar("DXMT_RATE_MAP_DIAGNOSTIC_SHADER_MASK");
+      if (!diagnostic_mask.empty()) {
+        // No-map ablation only: never change shaders for real mapped rendering.
+        if (env::getEnvVar("DXMT_STAY_WARPED") == "0x0" && diagnostic_mask.size() == 1 &&
+            diagnostic_mask[0] >= '0' && diagnostic_mask[0] <= '3') {
+          rate_map_mask = unsigned(diagnostic_mask[0] - '0');
+        } else {
+          ERR("Rate-map shader diagnostic requires DXMT_STAY_WARPED=0x0 and mask 0..3; using normal flags");
+        }
+      }
+      if (rate_map_mask & 1)
+        shader_flag |= SM50_SHADER_FLAG_RATE_MAP_POSITION;
+      if (rate_map_mask & 2)
+        shader_flag |= SM50_SHADER_FLAG_RATE_MAP_READ;
+      if (!diagnostic_mask.empty())
+        Logger::info(str::format("RATE_MAP_SHADER_DIAGNOSTIC mask=", rate_map_mask,
+                                " position=", unsigned(bool(rate_map_mask & 1)),
+                                " read=", unsigned(bool(rate_map_mask & 2))));
+    }
     if (Config::getInstance().getOption<bool>("d3d11.sampleNaNToZero", false))
       shader_flag |= SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO;
     if (Config::getInstance().getOption<bool>("d3d11.defuseFma", false))
@@ -26,12 +48,13 @@ template <typename Proc>
 class GeneralShaderCompileTask : public CompiledShader {
 public:
   GeneralShaderCompileTask(MTLD3D11Device *pDevice, ManagedShader shader,
-                           Proc &&proc, std::string func_name, const Sha1Digest& variant_digest)
+                           Proc &&proc, std::string func_name, const Sha1Digest& variant_digest,
+                           SM50_SHADER_FLAG flags = getGlobalShaderFlag())
       : CompiledShader(), proc(std::forward<Proc>(proc)), func_name(func_name), device_(pDevice),
         shader_(shader), variant_digest_(variant_digest) {
     sm50_common.type = SM50_SHADER_COMMON;
     sm50_common.metal_version = (SM50_SHADER_METAL_VERSION)pDevice->GetDXMTDevice().metalVersion();
-    sm50_common.flags = getGlobalShaderFlag();
+    sm50_common.flags = flags;
     sm50_common.next = nullptr;
   }
 
@@ -167,11 +190,20 @@ std::unique_ptr<CompiledShader>
 CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
                     ShaderVariantPixel variant) {
   Sha1HashState h;
-  h.update(getGlobalShaderFlag());
+  auto flags = getGlobalShaderFlag();
+  if (!variant.rate_map_read)
+    flags = SM50_SHADER_FLAG(unsigned(flags) & ~unsigned(SM50_SHADER_FLAG_RATE_MAP_READ));
+  h.update(flags);
   h.update(variant.sample_mask);
   h.update(variant.unorm_output_reg_mask);
   h.update(variant.dual_source_blending);
   h.update(variant.disable_depth_output);
+  const bool read_masked = variant.rate_map_read &&
+      variant.read_slots != std::array<uint32_t, 4>{~0u, ~0u, ~0u, ~0u};
+  if (read_masked) {
+    h.update(uint32_t{0x52534d31}); // Specialization epoch, distinct from historical full variants.
+    for (auto word : variant.read_slots) h.update(word);
+  }
   auto variant_digest = h.final();
   std::string func_name = "ps_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
 
@@ -179,6 +211,13 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     SM50_SHADER_PSO_PIXEL_SHADER_DATA data;
     data.type = SM50_SHADER_PSO_PIXEL_SHADER;
     data.next = common;
+    SM50_SHADER_RATE_MAP_READ_MASK_DATA mask{};
+    if (read_masked) {
+      mask.type = SM50_SHADER_RATE_MAP_READ_MASK;
+      mask.next = common;
+      std::copy(variant.read_slots.begin(), variant.read_slots.end(), mask.slots);
+      data.next = &mask;
+    }
     data.sample_mask = variant.sample_mask;
     data.dual_source_blending = variant.dual_source_blending;
     data.disable_depth_output = variant.disable_depth_output;
@@ -197,7 +236,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     return compile_result;
   };
   return std::make_unique<GeneralShaderCompileTask<decltype(proc)>>(
-      pDevice, shader, std::move(proc), func_name, variant_digest);
+      pDevice, shader, std::move(proc), func_name, variant_digest, flags);
 };
 
 template <>
@@ -286,6 +325,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
     SM50_SHADER_GS_PASS_THROUGH_DATA gs_passthrough;
     SM50_SHADER_PSO_TESSELLATOR_DATA pso_tess;
+    gs_passthrough.type = SM50_SHADER_GS_PASS_THROUGH;
     gs_passthrough.DataEncoded = variant.gs_passthrough;
     gs_passthrough.RasterizationDisabled = variant.rasterization_disabled;
     gs_passthrough.next = &pso_tess;

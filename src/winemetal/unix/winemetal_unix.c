@@ -4,14 +4,20 @@
 #import <ColorSync/ColorSync.h>
 #import <CoreFoundation/CFRunLoop.h>
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/QuartzCore.h>
 #include "objc/objc-runtime.h"
 #include <bootstrap.h>
 #include <mach/mach_port.h>
+#include <mach/mach_vm.h>
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
 #include "../airconv_thunks.h"
+#include "winemetal_fixed_psvr2_profile.h"
+#ifdef THRESHOLD_SHARED_FOVEATION
+#include <threshold_foveation.h>
+#endif
 
 typedef int NTSTATUS;
 #define STATUS_SUCCESS 0
@@ -24,6 +30,202 @@ execute_on_main(dispatch_block_t block) {
   } else {
     dispatch_sync(dispatch_get_main_queue(), block);
   }
+}
+
+#ifdef THRESHOLD_SHARED_FOVEATION
+static NTSTATUS
+_MTLDevice_retainRasterizationRateMap(void *args) {
+  struct unixcall_mtldevice_retainobject *params = args;
+  params->ret = 0;
+  struct tf_metal_map_info info;
+  if (tf_abi_version() != TF_ABI_VERSION ||
+      tf_metal_get_map_info((void *)params->object, 0, &info) || info.layer_count != 1)
+    return STATUS_SUCCESS;
+  id<MTLRasterizationRateMap> map = (id<MTLRasterizationRateMap>)params->object;
+  if (map.device != (id<MTLDevice>)params->device) return STATUS_SUCCESS;
+  if (params->info.ptr) {
+    const struct WMTSize *size = params->info.ptr;
+    if (info.logical_width != size->width || info.logical_height != size->height)
+      return STATUS_SUCCESS;
+  }
+  params->ret = (obj_handle_t)[map retain];
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLDevice_rateMapInversePositions(void *args) {
+  struct unixcall_rate_map_inverse_positions *p = args;
+  p->ret = 0;
+  struct tf_metal_map_info info;
+  if (tf_abi_version() != TF_ABI_VERSION ||
+      tf_metal_get_map_info((void *)p->map, 0, &info) || info.layer_count != 1)
+    return STATUS_SUCCESS;
+  id<MTLRasterizationRateMap> map = (id<MTLRasterizationRateMap>)p->map;
+  if (map.device != (id<MTLDevice>)p->device) return STATUS_SUCCESS;
+  p->logical_size = (struct WMTSize){info.logical_width, info.logical_height, 1};
+  p->ret = (obj_handle_t)tf_metal_copy_coordinate_buffer(map, 0);
+  return STATUS_SUCCESS;
+}
+#else
+static NTSTATUS
+_MTLDevice_retainRasterizationRateMap(void *args) {
+  struct unixcall_mtldevice_retainobject *params = args;
+  params->ret = 0;
+  id object = (id)params->object;
+  if (!object || ![object respondsToSelector:@selector(physicalSizeForLayer:)] ||
+      ![object respondsToSelector:@selector(screenSize)] ||
+      ![object respondsToSelector:@selector(layerCount)] ||
+      ![object respondsToSelector:@selector(device)]) return STATUS_SUCCESS;
+  id<MTLRasterizationRateMap> map = object;
+  if (map.device != (id<MTLDevice>)params->device || map.layerCount != 1) return STATUS_SUCCESS;
+  if (params->info.ptr) {
+    const struct WMTSize *size = params->info.ptr;
+    MTLSize logical = map.screenSize;
+    MTLSize physical = [map physicalSizeForLayer:0];
+    if (logical.width != size->width || logical.height != size->height ||
+        physical.width > size->width || physical.height > size->height) return STATUS_SUCCESS;
+  }
+  params->ret = (obj_handle_t)[map retain];
+  return STATUS_SUCCESS;
+}
+
+// Immutable single-layer map owns its cached inverse-coordinate buffer.
+static NTSTATUS
+_MTLDevice_rateMapInversePositions(void *args) {
+  struct unixcall_rate_map_inverse_positions *p=args;
+  p->ret=0;
+  id<MTLRasterizationRateMap> map=(id<MTLRasterizationRateMap>)p->map;
+  if(!map || ![map respondsToSelector:@selector(screenSize)] || map.device!=(id<MTLDevice>)p->device || map.layerCount!=1)
+    return STATUS_SUCCESS;
+  MTLSize logical=map.screenSize, physical=[map physicalSizeForLayer:0];
+  if(!physical.width || !physical.height || physical.width>16384 || physical.height>16384 ||
+      !logical.width || !logical.height || logical.width>16384 || logical.height>16384) return STATUS_SUCCESS;
+  p->logical_size=(struct WMTSize){logical.width,logical.height,1};
+  static char cache_key;
+  @synchronized((id)map) {
+    id<MTLBuffer> buffer=objc_getAssociatedObject((id)map,&cache_key);
+    if(!buffer) {
+      buffer=[map.device newBufferWithLength:(4+physical.width+physical.height+2*(logical.width+logical.height)+2)*sizeof(float) options:MTLResourceStorageModeShared];
+      if(!buffer) return STATUS_SUCCESS;
+      float *values=buffer.contents;
+      values[0]=physical.width;values[1]=physical.height;values[2]=logical.width;values[3]=logical.height;
+      for(NSUInteger i=0;i<physical.width;++i)
+        values[4+i]=[map mapPhysicalToScreenCoordinates:MTLCoordinate2DMake(i+.5f,.5f) forLayer:0].x;
+      for(NSUInteger i=0;i<physical.height;++i)
+        values[4+physical.width+i]=[map mapPhysicalToScreenCoordinates:MTLCoordinate2DMake(.5f,i+.5f) forLayer:0].y;
+      // Forward tables for shader reads of targets left in this map's layout:
+      // physical coordinate of each logical pixel boundary, per axis.
+      float *forward=values+4+physical.width+physical.height;
+      for(NSUInteger i=0;i<=logical.width;++i)
+        forward[i]=[map mapScreenToPhysicalCoordinates:MTLCoordinate2DMake(i,.5f) forLayer:0].x;
+      forward+=logical.width+1;
+      for(NSUInteger i=0;i<=logical.height;++i)
+        forward[i]=[map mapScreenToPhysicalCoordinates:MTLCoordinate2DMake(.5f,i) forLayer:0].y;
+      // Integer loads: the physical texel holding each logical pixel centre, per axis.
+      float *texel=forward+logical.height+1;
+      for(NSUInteger i=0;i<logical.width;++i) {
+        float p=[map mapScreenToPhysicalCoordinates:MTLCoordinate2DMake(i+.5f,.5f) forLayer:0].x;
+        texel[i]=fminf(fmaxf(floorf(p),0),physical.width-1);
+      }
+      texel+=logical.width;
+      for(NSUInteger i=0;i<logical.height;++i) {
+        float p=[map mapScreenToPhysicalCoordinates:MTLCoordinate2DMake(.5f,i+.5f) forLayer:0].y;
+        texel[i]=fminf(fmaxf(floorf(p),0),physical.height-1);
+      }
+      objc_setAssociatedObject((id)map,&cache_key,(id)buffer,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+      [buffer release];
+    }
+    p->ret=(obj_handle_t)[buffer retain];
+  }
+  return STATUS_SUCCESS;
+}
+
+#endif
+
+// Bounded fixed-centre prototype; reuse the existing map/position transport.
+static NTSTATUS
+_MTLDevice_newStereoRateMap(void *args) {
+  struct unixcall_stereo_rate_map *p=args;
+  p->ret=0;
+  @autoreleasepool {
+    id<MTLDevice> device=(id<MTLDevice>)p->device;
+    if(!p->width || !p->height || p->width>16384 || p->height>16384 || p->rate_percent<10 || p->rate_percent>100 ||
+        ![device supportsRasterizationRateMapWithLayerCount:1]) return STATUS_SUCCESS;
+    float outer=p->rate_percent/100.f;
+    // Explicit headset profile; the generic fixed prototype remains the default.
+    const char *profile=getenv("DXMT_STAY_WARPED_FIXED_PROFILE");
+    bool psvr2=profile && !strcmp(profile,"psvr2");
+    unsigned columns=psvr2 ? 2*WMT_FIXED_PSVR2_COLUMNS_PER_EYE : 16;
+    unsigned rows=psvr2 ? WMT_FIXED_PSVR2_ROWS : 8;
+    MTLRasterizationRateLayerDescriptor *layer=[[MTLRasterizationRateLayerDescriptor alloc]
+        initWithSampleCount:MTLSizeMake(columns,rows,1)];
+    for(unsigned i=0;i<columns;++i)
+      layer.horizontal[i]=@(psvr2 ? wmt_fixed_psvr2_horizontal(i,outer) :
+                            (((i&7)==3 || (i&7)==4)?1.f:outer));
+    for(unsigned i=0;i<rows;++i)
+      layer.vertical[i]=@(psvr2 ? wmt_fixed_psvr2_vertical(i,outer) :
+                          ((i==3 || i==4)?1.f:outer));
+    MTLRasterizationRateMapDescriptor *desc=[MTLRasterizationRateMapDescriptor
+        rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake(p->width,p->height,1) layer:layer];
+    id<MTLRasterizationRateMap> map=[device newRasterizationRateMapWithDescriptor:desc];
+    [layer release];
+    p->ret=(obj_handle_t)map;
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLDevice_newBaseFoveation(void *args) {
+  struct unixcall_base_foveation *p=args;
+  p->result=(struct WMTBaseFoveation){0};
+  @autoreleasepool {
+    id<MTLDevice> device=(id<MTLDevice>)p->device;
+    if(!p->width || !p->height || p->width>8192 || p->height>8192 ||
+        ![device supportsRasterizationRateMapWithLayerCount:1]) return STATUS_SUCCESS;
+    MTLRasterizationRateLayerDescriptor *layer=[[MTLRasterizationRateLayerDescriptor alloc]
+        initWithSampleCount:MTLSizeMake(8,8,1)];
+    for(unsigned i=0;i<8;++i) {
+      layer.horizontal[i]=@((i==3 || i==4)?1.f:.25f);
+      layer.vertical[i]=@((i==3 || i==4)?1.f:.25f);
+    }
+    MTLRasterizationRateMapDescriptor *desc=[MTLRasterizationRateMapDescriptor
+        rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake(p->width,p->height,1) layer:layer];
+    id<MTLRasterizationRateMap> map=[device newRasterizationRateMapWithDescriptor:desc];
+    [layer release];
+    if(!map) return STATUS_SUCCESS;
+    MTLSize physical=[map physicalSizeForLayer:0];
+    if(!physical.width || !physical.height || physical.width>p->width || physical.height>p->height) {
+      [map release];return STATUS_SUCCESS;
+    }
+    id<MTLBuffer> xy=[device newBufferWithLength:(p->width+p->height)*sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLComputePipelineState> pipeline=[(id)p->pipeline retain];
+    if(!pipeline) {
+      NSString *source=@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "kernel void unwarp(texture2d<float,access::sample> src [[texture(0)]],"
+        "texture2d<float,access::write> dst [[texture(1)]],constant float *xy [[buffer(0)]],"
+        "uint2 i [[thread_position_in_grid]]) { if(any(i>=uint2(dst.get_width(),dst.get_height()))) return;"
+        "constexpr sampler s(coord::pixel,filter::linear,address::clamp_to_edge);"
+        "dst.write(src.sample(s,float2(xy[i.x],xy[dst.get_width()+i.y])),i); }";
+      NSError *error=nil;
+      id<MTLLibrary> library=[device newLibraryWithSource:source options:nil error:&error];
+      id<MTLFunction> function=[library newFunctionWithName:@"unwarp"];
+      if(function) pipeline=[device newComputePipelineStateWithFunction:function error:&error];
+      [function release];[library release];
+    }
+    if(!xy || !pipeline) { [xy release];[pipeline release];[map release];return STATUS_SUCCESS; }
+    float *values=xy.contents;
+    for(unsigned i=0;i<p->width;++i) {
+      float x=[map mapScreenToPhysicalCoordinates:MTLCoordinate2DMake(i+.5f,.5f) forLayer:0].x;
+      values[i]=fminf(fmaxf(x,.5f),physical.width-.5f);
+    }
+    for(unsigned i=0;i<p->height;++i) {
+      float y=[map mapScreenToPhysicalCoordinates:MTLCoordinate2DMake(.5f,i+.5f) forLayer:0].y;
+      values[p->width+i]=fminf(fmaxf(y,.5f),physical.height-.5f);
+    }
+    p->result.map=(obj_handle_t)map;p->result.forward=(obj_handle_t)xy;p->result.pipeline=(obj_handle_t)pipeline;
+    p->result.physical_size=(struct WMTSize){physical.width,physical.height,1};
+  }
+  return STATUS_SUCCESS;
 }
 
 static NTSTATUS
@@ -340,7 +542,7 @@ _MTLDevice_newLibrary(void *obj) {
   id<MTLDevice> device = (id<MTLDevice>)params->device;
   NSError *err = NULL;
   params->ret_library = (obj_handle_t)[device newLibraryWithData:(dispatch_data_t)params->data error:&err];
-  params->ret_error = (obj_handle_t)err;
+  params->ret_error = (obj_handle_t)[err retain];
   return STATUS_SUCCESS;
 }
 
@@ -349,7 +551,35 @@ _MTLLibrary_newFunction(void *obj) {
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
   id<MTLLibrary> library = (id<MTLLibrary>)params->handle;
   NSString *name = [[NSString alloc] initWithCString:(char *)params->arg encoding:NSUTF8StringEncoding];
-  params->ret = (obj_handle_t)[library newFunctionWithName:name];
+  id<MTLFunction> function = [library newFunctionWithName:name];
+  // dxmt_command.metal's stay-warped copy shader, compiled here when the prebuilt internal
+  // library predates it (a build without the Metal toolchain copies that library).
+  if (!function && [name isEqualToString:@"fs_rate_map_unwarp"]) {
+    static NSString *const source =
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "struct unwarp_desc { float2 src_origin; float2 dst_origin; };\n"
+         "struct unwarp_in { float4 position [[position]]; };\n"
+         "fragment float4 fs_rate_map_unwarp(unwarp_in input [[stage_in]], texture2d<float> source [[texture(0)]],\n"
+         "    const device float *tables [[buffer(30)]], constant unwarp_desc &desc [[buffer(29)]]) {\n"
+         "  constexpr sampler linear_pixel(coord::pixel, filter::linear, address::clamp_to_edge);\n"
+         "  float2 physical = float2(tables[0], tables[1]);\n"
+         "  float2 logical = float2(tables[2], tables[3]);\n"
+         "  const device float *forward_x = tables + 4 + uint(physical.x) + uint(physical.y);\n"
+         "  const device float *forward_y = forward_x + uint(logical.x) + 1;\n"
+         "  float2 p = clamp(input.position.xy - desc.dst_origin + desc.src_origin, float2(0), logical);\n"
+         "  float2 cell = min(floor(p), logical - 1);\n"
+         "  float2 f = p - cell;\n"
+         "  float2 q = float2(mix(forward_x[uint(cell.x)], forward_x[uint(cell.x) + 1], f.x),\n"
+         "                    mix(forward_y[uint(cell.y)], forward_y[uint(cell.y) + 1], f.y));\n"
+         "  return source.sample(linear_pixel, clamp(q, float2(0.5), physical - 0.5));\n"
+         "}\n";
+    NSError *error = nil;
+    id<MTLLibrary> fallback = [library.device newLibraryWithSource:source options:nil error:&error];
+    if (!fallback) NSLog(@"winemetal: fs_rate_map_unwarp: %@", error);
+    function = [fallback newFunctionWithName:name];
+    [fallback release];
+  }
+  params->ret = (obj_handle_t)function;
   [name release];
   return STATUS_SUCCESS;
 }
@@ -389,7 +619,7 @@ _MTLDevice_newComputePipelineState(void *obj) {
       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
   params->ret_pso =
       (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
-  params->ret_error = (obj_handle_t)err;
+  params->ret_error = (obj_handle_t)[err retain];
   if (!err && info->binary_archive_for_serialization) {
     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
                                                                                                       error:&err];
@@ -411,6 +641,120 @@ _MTLCommandBuffer_computeCommandEncoder(void *obj) {
   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle
       computeCommandEncoderWithDispatchType:params->arg ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
   return STATUS_SUCCESS;
+}
+
+
+// Diagnostic (DXMT_PASS_TIMING=1): GPU time of every render pass, from Metal's stage-boundary
+// timestamp counters, summed per pass shape and printed to stderr every five seconds as
+// "PASS_TIMING <label> n=<passes> vertex_ms=<sum> fragment_ms=<sum>". Fragment time covers
+// tile load, shading and store. Compute and blit passes are not sampled.
+#define PASS_TIMING_MAX_PASSES 256
+#define PASS_TIMING_MAX_LABELS 256
+struct pass_timing_cb {
+  id<MTLCounterSampleBuffer> buffer;
+  unsigned count;
+  char labels[PASS_TIMING_MAX_PASSES][72];
+};
+static struct { char label[72]; double vertex, fragment; unsigned long n; } pass_timing_rows[PASS_TIMING_MAX_LABELS];
+static unsigned pass_timing_row_count;
+static double pass_timing_cb_span, pass_timing_last_print;
+static unsigned long pass_timing_cbs;
+static NSMutableArray *pass_timing_pool;
+static NSObject *pass_timing_lock;
+static char pass_timing_key;
+
+static int
+pass_timing_enabled(void) {
+  static int enabled = -1;
+  if (enabled < 0) { const char *v = getenv("DXMT_PASS_TIMING"); enabled = v && v[0] == '1'; }
+  return enabled;
+}
+
+static void
+pass_timing_finish(struct pass_timing_cb *state, id<MTLCommandBuffer> cmdbuf) {
+  NSData *data = state->count ? [state->buffer resolveCounterRange:NSMakeRange(0, state->count * 4)] : nil;
+  const MTLCounterResultTimestamp *ts = data.bytes;
+  @synchronized(pass_timing_lock) {
+    for (unsigned i = 0; ts && i < state->count; i++) {
+      const MTLCounterResultTimestamp *s = ts + i * 4;
+      if (s[0].timestamp == MTLCounterErrorValue || s[1].timestamp == MTLCounterErrorValue ||
+          s[2].timestamp == MTLCounterErrorValue || s[3].timestamp == MTLCounterErrorValue) continue;
+      unsigned row = 0;
+      while (row < pass_timing_row_count && strcmp(pass_timing_rows[row].label, state->labels[i])) row++;
+      if (row == PASS_TIMING_MAX_LABELS) continue;
+      if (row == pass_timing_row_count) { strcpy(pass_timing_rows[row].label, state->labels[i]); pass_timing_row_count++; }
+      pass_timing_rows[row].vertex += (double)(s[1].timestamp - s[0].timestamp) / 1e6;
+      pass_timing_rows[row].fragment += (double)(s[3].timestamp - s[2].timestamp) / 1e6;
+      pass_timing_rows[row].n++;
+    }
+    pass_timing_cb_span += (cmdbuf.GPUEndTime - cmdbuf.GPUStartTime) * 1e3;
+    pass_timing_cbs++;
+    [pass_timing_pool addObject:state->buffer];
+    double now = CFAbsoluteTimeGetCurrent();
+    if (!pass_timing_last_print) pass_timing_last_print = now;
+    if (now - pass_timing_last_print >= 5.0) {
+      fprintf(stderr, "PASS_TIMING_INTERVAL seconds=%.2f command_buffers=%lu cb_span_ms=%.1f\n",
+              now - pass_timing_last_print, pass_timing_cbs, pass_timing_cb_span);
+      for (unsigned row = 0; row < pass_timing_row_count; row++)
+        fprintf(stderr, "PASS_TIMING %s n=%lu vertex_ms=%.2f fragment_ms=%.2f\n", pass_timing_rows[row].label,
+                pass_timing_rows[row].n, pass_timing_rows[row].vertex, pass_timing_rows[row].fragment);
+      pass_timing_row_count = 0; pass_timing_cb_span = 0; pass_timing_cbs = 0; pass_timing_last_print = now;
+      memset(pass_timing_rows, 0, sizeof(pass_timing_rows));
+    }
+  }
+  [state->buffer release];
+  free(state);
+}
+
+static void
+pass_timing_attach(id<MTLCommandBuffer> cmdbuf, MTLRenderPassDescriptor *descriptor, const struct WMTRenderPassInfo *info) {
+  static dispatch_once_t once;
+  static id<MTLCounterSet> counter_set;
+  dispatch_once(&once, ^{
+    pass_timing_lock = [NSObject new]; pass_timing_pool = [NSMutableArray new];
+    id<MTLDevice> device = cmdbuf.device;
+    if ([device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
+      for (id<MTLCounterSet> set in device.counterSets)
+        if ([set.name isEqualToString:MTLCommonCounterSetTimestamp]) counter_set = [set retain];
+    fprintf(stderr, "PASS_TIMING %s\n", counter_set ? "enabled" : "unavailable: no stage-boundary timestamp counters");
+  });
+  if (!counter_set) return;
+  NSValue *value = objc_getAssociatedObject(cmdbuf, &pass_timing_key);
+  struct pass_timing_cb *state = value.pointerValue;
+  if (!state) {
+    state = calloc(1, sizeof(*state));
+    @synchronized(pass_timing_lock) {
+      if (pass_timing_pool.count) { state->buffer = [pass_timing_pool.lastObject retain]; [pass_timing_pool removeLastObject]; }
+    }
+    if (!state->buffer) {
+      MTLCounterSampleBufferDescriptor *d = [MTLCounterSampleBufferDescriptor new];
+      d.counterSet = counter_set; d.storageMode = MTLStorageModeShared; d.sampleCount = PASS_TIMING_MAX_PASSES * 4;
+      state->buffer = [cmdbuf.device newCounterSampleBufferWithDescriptor:d error:nil];
+      [d release];
+    }
+    if (!state->buffer) { free(state); return; }
+    objc_setAssociatedObject(cmdbuf, &pass_timing_key, [NSValue valueWithPointer:state], OBJC_ASSOCIATION_RETAIN);
+    [cmdbuf addCompletedHandler:^(id<MTLCommandBuffer> done) { pass_timing_finish(state, done); }];
+  }
+  if (state->count == PASS_TIMING_MAX_PASSES) return;
+  unsigned colors = 0;
+  id<MTLTexture> first = nil;
+  for (unsigned i = 0; i < 8; i++)
+    if (info->colors[i].texture) { colors++; if (!first) first = (id<MTLTexture>)info->colors[i].texture; }
+  id<MTLTexture> depth = (id<MTLTexture>)(info->depth.texture ? info->depth.texture : info->stencil.texture);
+  id<MTLTexture> shape = first ? first : depth;
+  snprintf(state->labels[state->count], sizeof(state->labels[0]), "%lux%lu layers=%u s%lu colors=%u fmt=%lu load=%d store=%d depth=%lu dload=%d dstore=%d mapped=%d",
+           (unsigned long)shape.width, (unsigned long)shape.height, (unsigned)info->render_target_array_length,
+           (unsigned long)shape.sampleCount, colors, (unsigned long)first.pixelFormat,
+           first ? (int)info->colors[0].load_action : -1, first ? (int)info->colors[0].store_action : -1,
+           (unsigned long)depth.pixelFormat, depth ? (int)info->depth.load_action : -1, depth ? (int)info->depth.store_action : -1,
+           info->rasterization_rate_map != 0);
+  MTLRenderPassSampleBufferAttachmentDescriptor *a = descriptor.sampleBufferAttachments[0];
+  unsigned base = state->count * 4;
+  a.sampleBuffer = state->buffer;
+  a.startOfVertexSampleIndex = base; a.endOfVertexSampleIndex = base + 1;
+  a.startOfFragmentSampleIndex = base + 2; a.endOfFragmentSampleIndex = base + 3;
+  state->count++;
 }
 
 static NTSTATUS
@@ -460,11 +804,15 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
   descriptor.renderTargetHeight = info->render_target_height;
   descriptor.renderTargetWidth = info->render_target_width;
   descriptor.visibilityResultBuffer = (id<MTLBuffer>)info->visibility_buffer;
+  descriptor.rasterizationRateMap = (id<MTLRasterizationRateMap>)info->rasterization_rate_map;
 
   if (info->tile_height && info->tile_width) {
     descriptor.tileWidth = info->tile_width;
     descriptor.tileHeight = info->tile_height;
   }
+
+  if (pass_timing_enabled())
+    pass_timing_attach((id<MTLCommandBuffer>)params->handle, descriptor, info);
 
   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle renderCommandEncoderWithDescriptor:descriptor];
 
@@ -574,7 +922,7 @@ _MTLDevice_newRenderPipelineState(void *obj) {
                                                                                               options:options
                                                                                            reflection:nil
                                                                                                 error:&err];
-  params->ret_error = (obj_handle_t)err;
+  params->ret_error = (obj_handle_t)[err retain];
   if (!err && info->binary_archive_for_serialization) {
     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
                                                                                                      error:&err];
@@ -645,7 +993,7 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
                                                                                                   options:options
                                                                                                reflection:nil
                                                                                                     error:&err];
-  params->ret_error = (obj_handle_t)err;
+  params->ret_error = (obj_handle_t)[err retain];
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
   if (@available(macOS 15, *)) {
     if (!err && info->binary_archive_for_serialization) {
@@ -1699,6 +2047,68 @@ struct macdrv_functions_t {
 }
 @end
 
+/* The view showing another process's swapchain in a window's content view.
+ * Wine's content views do not autoresize their subviews, and a swapchain can
+ * be hosted before its window has a size (Steam's sign-in window and launch
+ * dialogs are hosted at 0x0), so follow the content view's bounds here. */
+@interface DXMTRemoteLayerHostView : DXMTWineMetalView
+@end
+
+@implementation DXMTRemoteLayerHostView
+- (void)viewDidMoveToSuperview {
+  NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+  [center removeObserver:self name:NSViewFrameDidChangeNotification object:nil];
+  NSView *superview = self.superview;
+  if (!superview) return;
+  superview.postsFrameChangedNotifications = YES;
+  [center addObserver:self
+             selector:@selector(superviewFrameDidChange:)
+                 name:NSViewFrameDidChangeNotification
+               object:superview];
+  self.frame = superview.bounds;
+}
+
+- (void)superviewFrameDidChange:(NSNotification *)notification {
+  self.frame = self.superview.bounds;
+  if (getenv("DXMT_REMOTE_LAYER_DEBUG"))
+    fprintf(stderr, "winemetal: remote layer view %p follows its content view to %.0fx%.0f\n", self,
+            self.frame.size.width, self.frame.size.height);
+}
+
+- (void)dealloc {
+  [[NSNotificationCenter defaultCenter] removeObserver:self];
+  [super dealloc];
+}
+@end
+
+/* Cross-process presentation (DXMT_CROSS_PROCESS_SWAPCHAIN=host). A swapchain
+ * for another process's window renders into a layer attached to a CAContext;
+ * the window's process shows that context through a CALayerHost. These are
+ * private QuartzCore interfaces, declared and checked at runtime as Chromium
+ * does (ui/base/cocoa/remote_layer_api). */
+typedef uint32_t DXMTCAContextID;
+
+@interface CAContext : NSObject
++ (instancetype)contextWithCGSConnection:(DXMTCAContextID)connection options:(NSDictionary *)options;
+@property(readonly) DXMTCAContextID contextId;
+@property(retain) CALayer *layer;
+@end
+
+@interface CALayerHost : CALayer
+@property DXMTCAContextID contextId;
+@end
+
+static bool
+dxmt_remote_layer_supported(void) {
+  Class context_class = NSClassFromString(@"CAContext");
+  Class host_class = NSClassFromString(@"CALayerHost");
+  return context_class && [context_class respondsToSelector:@selector(contextWithCGSConnection:options:)] &&
+         class_getProperty(context_class, "contextId") && class_getProperty(context_class, "layer") && host_class &&
+         [host_class instancesRespondToSelector:@selector(setContextId:)] &&
+         dlsym(RTLD_DEFAULT, "CGSMainConnectionID");
+}
+
+
 static void
 create_wine_window_metal_view(struct unixcall_create_metal_view_from_hwnd *params) {
   execute_on_main(^{
@@ -1749,7 +2159,37 @@ _CreateMetalViewFromHWND(void *obj) {
   if (pfn_get_win_data && pfn_release_win_data && pfn_macdrv_view_create_metal_view &&
       pfn_macdrv_view_get_metal_layer) {
     struct macdrv_win_data *win_data = pfn_get_win_data((HWND)params->hwnd);
-    if (!win_data) return STATUS_UNSUCCESSFUL;
+    if (!win_data) {
+      /* Another process's window (for example a Chromium GPU process drawing for
+       * its browser process). DXMT_CROSS_PROCESS_SWAPCHAIN=offscreen gives it a
+       * layer in no window, so creation succeeds and presents are discarded. */
+      const char *mode = getenv("DXMT_CROSS_PROCESS_SWAPCHAIN");
+      if (mode && !strcmp(mode, "host") && dxmt_remote_layer_supported()) {
+        execute_on_main(^{
+          CAMetalLayer *layer = [CAMetalLayer layer];
+          layer.device = (id<MTLDevice>)params->device;
+          layer.anchorPoint = CGPointZero;
+          uint32_t (*main_connection)(void) = dlsym(RTLD_DEFAULT, "CGSMainConnectionID");
+          CAContext *context =
+              [[NSClassFromString(@"CAContext") contextWithCGSConnection:main_connection() options:@{}] retain];
+          context.layer = layer;
+          params->ret_view = (obj_handle_t)context;
+          params->ret_layer = (obj_handle_t)layer;
+        });
+        return STATUS_SUCCESS;
+      }
+      if (!mode || strcmp(mode, "offscreen")) return STATUS_UNSUCCESSFUL;
+      execute_on_main(^{
+        DXMTWineMetalView *view = [[DXMTWineMetalView alloc] initWithFrame:NSMakeRect(0, 0, 1, 1)];
+        CAMetalLayer *layer = [CAMetalLayer layer];
+        layer.device = (id<MTLDevice>)params->device;
+        view.wantsLayer = YES;
+        view.layer = layer;
+        params->ret_view = (obj_handle_t)view;
+        params->ret_layer = (obj_handle_t)layer;
+      });
+      return STATUS_SUCCESS;
+    }
     macdrv_metal_view view =
         pfn_macdrv_view_create_metal_view(win_data->client_cocoa_view, (macdrv_metal_device)params->device);
     params->ret_view = (obj_handle_t)view;
@@ -1765,8 +2205,96 @@ _CreateMetalViewFromHWND(void *obj) {
 }
 
 static NTSTATUS
+_WMTRemoteLayerContextId(void *obj) {
+  struct unixcall_generic_obj_uint64_ret *params = obj;
+  Class context_class = NSClassFromString(@"CAContext");
+  id view = (id)params->handle;
+  params->ret = context_class && [view isKindOfClass:context_class] ? ((CAContext *)view).contextId : 0;
+  return STATUS_SUCCESS;
+}
+
+/* A remote layer's size in the host window (its client area, in points); the
+ * drawable is scaled to fill it. Nothing else lays out a context's root layer. */
+static NTSTATUS
+_WMTSetRemoteLayerFrame(void *obj) {
+  struct unixcall_generic_obj_uint64_noret *params = obj;
+  CAMetalLayer *layer = (CAMetalLayer *)params->handle;
+  CGFloat width = (uint32_t)(params->arg >> 32), height = (uint32_t)params->arg;
+  execute_on_main(^{
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.frame = CGRectMake(0, 0, width, height);
+    [CATransaction commit];
+  });
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_WMTHostRemoteLayer(void *obj) {
+  struct unixcall_generic_obj_uint64_obj_ret *params = obj;
+  params->ret = NULL_OBJECT_HANDLE;
+  if (!dxmt_remote_layer_supported()) return STATUS_UNSUCCESSFUL;
+
+  struct macdrv_win_data *(*pfn_get_win_data)(HWND hwnd) = NULL;
+  void (*pfn_release_win_data)(struct macdrv_win_data *data) = NULL;
+  struct macdrv_functions_t *macdrv_functions;
+  if ((macdrv_functions = dlsym(RTLD_DEFAULT, "macdrv_functions"))) {
+    pfn_get_win_data = macdrv_functions->get_win_data;
+    pfn_release_win_data = macdrv_functions->release_win_data;
+  } else {
+    pfn_get_win_data = dlsym(RTLD_DEFAULT, "get_win_data");
+    pfn_release_win_data = dlsym(RTLD_DEFAULT, "release_win_data");
+  }
+  if (!pfn_get_win_data || !pfn_release_win_data) return STATUS_UNSUCCESSFUL;
+  struct macdrv_win_data *win_data = pfn_get_win_data((HWND)params->handle);
+  if (!win_data) return STATUS_UNSUCCESSFUL;
+  /* Not on AppKit's thread while holding the window data lock. */
+  NSView *content = [(NSView *)win_data->client_cocoa_view retain];
+  pfn_release_win_data(win_data);
+  DXMTCAContextID context_id = (DXMTCAContextID)params->arg;
+  if (content) {
+    execute_on_main(^{
+      DXMTRemoteLayerHostView *view = [[DXMTRemoteLayerHostView alloc] initWithFrame:content.bounds];
+      CALayerHost *host = [[NSClassFromString(@"CALayerHost") alloc] init];
+      host.contextId = context_id;
+      host.anchorPoint = CGPointZero;
+      /* The remote layer's origin is its top left; AppKit's is bottom left. */
+      view.wantsLayer = YES;
+      view.layer = [CALayer layer];
+      view.layer.geometryFlipped = YES;
+      /* Stay above sibling views made later, such as Wine's views for the
+       * window's own children (Chromium's "Chrome Legacy Window" covers the
+       * whole page and would hide the content). */
+      view.layer.zPosition = 1e6;
+      [view.layer addSublayer:host];
+      [host release];
+      [content addSubview:view positioned:NSWindowAbove relativeTo:nil];
+      params->ret = (obj_handle_t)view;
+      if (getenv("DXMT_REMOTE_LAYER_DEBUG"))
+        fprintf(stderr, "winemetal: context %u hosted in %s %p (%.0fx%.0f, hidden %d, layer %s) of window %s %p (%.0fx%.0f, opaque %d)\n",
+                context_id, object_getClassName(content), content, content.bounds.size.width,
+                content.bounds.size.height, content.hiddenOrHasHiddenAncestor, object_getClassName(content.layer),
+                object_getClassName(content.window), content.window, content.window.frame.size.width,
+                content.window.frame.size.height, content.window.opaque);
+    });
+    [content release];
+  }
+  return params->ret ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
+static NTSTATUS
 _ReleaseMetalView(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
+
+  Class context_class = NSClassFromString(@"CAContext");
+  if (context_class && [(id)params->handle isKindOfClass:context_class]) {
+    execute_on_main(^{
+      CAContext *context = (CAContext *)params->handle;
+      context.layer = nil;
+      [context release];
+    });
+    return STATUS_SUCCESS;
+  }
 
   if ([(id)params->handle isKindOfClass:[DXMTWineMetalView class]]) {
     execute_on_main(^{
@@ -1949,6 +2477,12 @@ struct SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT_DATA32 {
   uint32_t elements;
 };
 
+struct SM50_SHADER_RATE_MAP_READ_MASK_DATA32 {
+  uint32_t next;
+  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+  uint32_t slots[4];
+};
+
 struct SM50_SHADER_COMMON_DATA32 {
   uint32_t next;
   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
@@ -2036,6 +2570,16 @@ sm50_compilation_argument32_convert(
       data->strides[2] = src->strides[2];
       data->strides[3] = src->strides[3];
       data->elements = UInt32ToPtr(src->elements);
+      break;
+    }
+    case SM50_SHADER_RATE_MAP_READ_MASK: {
+      struct SM50_SHADER_RATE_MAP_READ_MASK_DATA32 *src = (void *)args32;
+      struct SM50_SHADER_RATE_MAP_READ_MASK_DATA *data = malloc(sizeof(*data));
+      last_arg->next = data;
+      last_arg = (void *)data;
+      data->next = NULL;
+      data->type = src->type;
+      memcpy(data->slots, src->slots, sizeof(data->slots));
       break;
     }
     case SM50_SHADER_COMMON: {
@@ -2386,8 +2930,10 @@ GetChromaticity_xy(ColorSyncProfileRef profile, CFStringRef tag, float *out_x, f
   CFDataRef tag_data = ColorSyncProfileCopyTag(profile, tag);
   if (!tag_data)
     return false;
-  if (CFDataGetLength(tag_data) != sizeof(icc_XYZ_t))
+  if (CFDataGetLength(tag_data) != sizeof(icc_XYZ_t)) {
+    CFRelease(tag_data);
     return false;
+  }
   icc_XYZ_t *data = (icc_XYZ_t *)CFDataGetBytePtr(tag_data);
   if (data->sig != 0x205a5958)
     return false;
@@ -2396,6 +2942,7 @@ GetChromaticity_xy(ColorSyncProfileRef profile, CFStringRef tag, float *out_x, f
   double Z = (int32_t)__builtin_bswap32(data->z) / 65536.0;
   *out_x = X / (X + Y + Z);
   *out_y = Y / (X + Y + Z);
+  CFRelease(tag_data);
   return true;
 }
 
@@ -2432,8 +2979,13 @@ _WMTGetDisplayDescription(void *obj) {
   CGDirectDisplayID display_id = params->handle;
   struct WMTDisplayDescription *desc_out = params->arg.ptr;
   ColorSyncProfileRef profile = ColorSyncProfileCreateWithDisplayID(display_id);
-  if (!profile || !GetDisplayColorGamut(profile, desc_out))
-    GetDisplayColorGamut(ColorSyncProfileCreateWithName(kColorSyncGenericRGBProfile), desc_out);
+  ColorSyncProfileRef fallback = NULL;
+  if (!profile || !GetDisplayColorGamut(profile, desc_out)) {
+    fallback = ColorSyncProfileCreateWithName(kColorSyncGenericRGBProfile);
+    if (fallback)
+      GetDisplayColorGamut(fallback, desc_out);
+  }
+  @autoreleasepool {
   NSScreen *screen = GetNSScreenForDisplayID(display_id);
   if (screen) {
     desc_out->maximum_edr_color_component_value = [screen maximumExtendedDynamicRangeColorComponentValue];
@@ -2446,6 +2998,11 @@ _WMTGetDisplayDescription(void *obj) {
     desc_out->maximum_reference_edr_color_component_value = 0.0;
     desc_out->maximum_potential_edr_color_component_value = 1.0;
   }
+  }
+  if (profile)
+    CFRelease(profile);
+  if (fallback)
+    CFRelease(fallback);
   return STATUS_SUCCESS;
 }
 
@@ -2496,7 +3053,7 @@ _MTLLibrary_newFunctionWithConstants(void *obj) {
     [values setConstantValue:constants[i].data.ptr type:(MTLDataType)constants[i].type atIndex:constants[i].index];
 
   params->ret = (obj_handle_t)[library newFunctionWithName:name constantValues:values error:&err];
-  params->ret_error = (obj_handle_t)err;
+  params->ret_error = (obj_handle_t)[err retain];
   [name release];
   [values release];
   return STATUS_SUCCESS;
@@ -2539,6 +3096,7 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
   CAMetalLayer *layer = (CAMetalLayer *)params->layer;
   struct WMTHDRMetadata *hdr_metadata_out = params->hdr_metadata.ptr;
 
+  @autoreleasepool {
   params->version = 0;
   if (![layer.delegate isKindOfClass:NSView.class])
     return STATUS_SUCCESS;
@@ -2561,6 +3119,7 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
       layer.wantsExtendedDynamicRangeContent ? screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
   params->edr_value.maximum_potential_edr_color_component_value =
       screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
+  }
 
   return STATUS_SUCCESS;
 }
@@ -2724,7 +3283,7 @@ _MTLDevice_newBinaryArchive(void *obj) {
   }
   NSError *err = NULL;
   params->ret_archive = (obj_handle_t)[(id<MTLDevice>)params->device newBinaryArchiveWithDescriptor:desc error:&err];
-  params->ret_error = (obj_handle_t)err;
+  params->ret_error = (obj_handle_t)[err retain];
   [desc release];
   if (url)
     [url release];
@@ -2740,7 +3299,7 @@ _MTLBinaryArchive_serialize(void *obj) {
   NSURL *url = [[NSURL alloc] initFileURLWithPath:path_str];
   NSError *err = NULL;
   [(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err];
-  params->ret_error = (obj_handle_t)err;
+  params->ret_error = (obj_handle_t)[err retain];
   [url release];
   [path_str release];
   return STATUS_SUCCESS;
@@ -2856,6 +3415,117 @@ _MTLDevice_importSharedTexture(void *obj) {
   actual.mach_port = 0; // Lookup right already released; the texture owns its capability.
   *expected = actual;
   params->ret = (obj_handle_t)texture;
+  return STATUS_SUCCESS;
+}
+
+
+// In-process imports: validate and retain the exact runtime-owned object.
+static NTSTATUS
+_MTLDevice_retainTextureObject(void *obj) {
+  struct unixcall_mtldevice_retainobject *params = obj;
+  params->ret = 0;
+  @autoreleasepool {
+    id<MTLDevice> device = (id<MTLDevice>)params->device;
+    id<MTLTexture> texture = (id<MTLTexture>)params->object;
+    struct WMTTextureInfo *expected = params->info.ptr;
+    if (!device || !texture || !expected || ![texture conformsToProtocol:@protocol(MTLTexture)] ||
+        texture.device.registryID != device.registryID || texture.framebufferOnly) return STATUS_SUCCESS;
+    struct WMTTextureInfo actual = {0};
+    extract_texture_descriptor(texture, &actual);
+    if (actual.pixel_format != expected->pixel_format || actual.width != expected->width ||
+        actual.height != expected->height || actual.depth != expected->depth ||
+        actual.type != expected->type || actual.array_length != expected->array_length ||
+        actual.mipmap_level_count != expected->mipmap_level_count || actual.sample_count != expected->sample_count ||
+        (actual.usage & expected->usage) != expected->usage) return STATUS_SUCCESS;
+    actual.gpu_resource_id = texture.gpuResourceID._impl;
+    actual.mach_port = 0;
+    *expected = actual;
+    params->ret = (obj_handle_t)[texture retain];
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLDevice_retainEventObject(void *obj) {
+  struct unixcall_mtldevice_retainobject *params = obj;
+  params->ret = 0;
+  @autoreleasepool {
+    id<MTLDevice> device = (id<MTLDevice>)params->device;
+    id<MTLSharedEvent> event = (id<MTLSharedEvent>)params->object;
+    if (!device || !event || ![event conformsToProtocol:@protocol(MTLSharedEvent)]) return STATUS_SUCCESS;
+    // MTLSharedEvent.device can legitimately be nil.
+    if (event.device && event.device.registryID != device.registryID) return STATUS_SUCCESS;
+    params->ret = (obj_handle_t)[event retain];
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLTexture_createSharedMachPort(void *obj) {
+  struct unixcall_mtltexture_sharedmachport *params = obj;
+  params->ret = 0;
+  @autoreleasepool {
+    id<MTLTexture> texture = (id<MTLTexture>)params->texture;
+    MTLSharedTextureHandle *handle = texture ? [texture newSharedTextureHandle] : nil;
+    if (handle) {
+      params->ret = [handle createMachPort];
+      [handle release];
+    }
+  }
+  return STATUS_SUCCESS;
+}
+
+/* Shared buffers: Metal cannot export a buffer, so the pages come from a Mach
+ * memory entry that another process maps; both sides wrap the same pages with
+ * newBufferWithBytesNoCopy. 16 KiB alignment satisfies Metal under Rosetta. */
+#define SHARED_BUFFER_ALIGN 0x4000ull
+
+static NTSTATUS
+_MTLDevice_newSharedBuffer(void *obj) {
+  struct unixcall_mtldevice_newsharedbuffer *params = obj;
+  id<MTLDevice> device = (id<MTLDevice>)params->device;
+  struct WMTBufferInfo *info = params->info.ptr;
+  mach_vm_size_t size = (info->length + SHARED_BUFFER_ALIGN - 1) & ~(SHARED_BUFFER_ALIGN - 1);
+  mach_vm_address_t addr = 0;
+  mach_port_t entry = params->mach_port;
+  bool created = false;
+  kern_return_t kr;
+  params->ret = 0;
+  if ((info->options & (MTLResourceStorageModePrivate | MTLResourceStorageModeManaged)) || !size)
+    return STATUS_SUCCESS;
+  if (!entry) {
+    kr = mach_vm_map(mach_task_self(), &addr, size, SHARED_BUFFER_ALIGN - 1, VM_FLAGS_ANYWHERE, MEMORY_OBJECT_NULL, 0,
+                     FALSE, VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS) return STATUS_SUCCESS;
+    memory_object_size_t entry_size = size;
+    kr = mach_make_memory_entry_64(mach_task_self(), &entry_size, addr,
+                                   VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_VM_SHARE, &entry, MACH_PORT_NULL);
+    if (kr != KERN_SUCCESS || entry_size < size) {
+      if (kr == KERN_SUCCESS) mach_port_deallocate(mach_task_self(), entry);
+      mach_vm_deallocate(mach_task_self(), addr, size);
+      return STATUS_SUCCESS;
+    }
+    created = true;
+  } else {
+    kr = mach_vm_map(mach_task_self(), &addr, size, SHARED_BUFFER_ALIGN - 1, VM_FLAGS_ANYWHERE, entry, 0, FALSE,
+                     VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS) return STATUS_SUCCESS;
+  }
+  id<MTLBuffer> buffer = [device newBufferWithBytesNoCopy:(void *)addr
+                                                   length:size
+                                                  options:(enum MTLResourceOptions)info->options
+                                              deallocator:^(void *pointer, NSUInteger length) {
+                                                mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)pointer, length);
+                                              }];
+  if (!buffer) {
+    mach_vm_deallocate(mach_task_self(), addr, size);
+    if (created) mach_port_deallocate(mach_task_self(), entry);
+    return STATUS_SUCCESS;
+  }
+  info->memory.ptr = (void *)addr;
+  info->gpu_address = [buffer gpuAddress];
+  params->mach_port = entry;
+  params->ret = (obj_handle_t)buffer;
   return STATUS_SUCCESS;
 }
 
@@ -3072,7 +3742,7 @@ _MTLDevice_newTileRenderPipelineState(void *obj) {
                                                                                                   options:options
                                                                                                reflection:nil
                                                                                                     error:&err];
-  params->ret_error = (obj_handle_t)err;
+  params->ret_error = (obj_handle_t)[err retain];
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
   if (@available(macOS 15, *)) {
     if (!err && info->binary_archive_for_serialization) {
@@ -3093,7 +3763,7 @@ _MTLDevice_newResidencySet(void *obj) {
   MTLResidencySetDescriptor *descriptor = [[MTLResidencySetDescriptor alloc] init];
   descriptor.initialCapacity = params->init_capacity;
   params->ret_set = (obj_handle_t)[(id<MTLDevice>)params->device newResidencySetWithDescriptor:descriptor error:&err];
-  params->ret_error = (obj_handle_t)err;
+  params->ret_error = (obj_handle_t)[err retain];
   [descriptor release];
   return STATUS_SUCCESS;
 }
@@ -3271,9 +3941,12 @@ _MTLDevice_newLibraryWithSource(void *obj) {
   NSString *source =
       [[NSString alloc] initWithBytes:params->source.ptr length:params->length encoding:NSASCIIStringEncoding];
   NSError *err = NULL;
-  params->ret_library = (obj_handle_t)[device newLibraryWithSource:source options:nil error:&err];
-  params->ret_error = (obj_handle_t)err;
+  MTLCompileOptions * options = [[MTLCompileOptions alloc] init];
+  options.languageVersion = MTLLanguageVersion3_1;
+  params->ret_library = (obj_handle_t)[device newLibraryWithSource:source options:options error:&err];
+  params->ret_error = (obj_handle_t)[err retain];
   [source release];
+  [options release];
   return STATUS_SUCCESS;
 }
 
@@ -3451,6 +4124,17 @@ const void *__wine_unix_call_funcs[] = {
     &_MTLTexture_getBytes,
     &_MTLDevice_importSharedTexture,
     &_MTLDevice_importSharedEvent,
+    &_MTLDevice_retainTextureObject,
+    &_MTLDevice_retainEventObject,
+    &_MTLDevice_newSharedBuffer,
+    &_MTLTexture_createSharedMachPort,
+    &_WMTRemoteLayerContextId,
+    &_WMTHostRemoteLayer,
+    &_WMTSetRemoteLayerFrame,
+    &_MTLDevice_retainRasterizationRateMap,
+    &_MTLDevice_rateMapInversePositions,
+    &_MTLDevice_newBaseFoveation,
+    &_MTLDevice_newStereoRateMap,
 };
 
 #ifndef DXMT_NATIVE
@@ -3603,5 +4287,16 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_MTLTexture_getBytes,
     &_MTLDevice_importSharedTexture,
     &_MTLDevice_importSharedEvent,
+    &_MTLDevice_retainTextureObject,
+    &_MTLDevice_retainEventObject,
+    &_MTLDevice_newSharedBuffer,
+    &_MTLTexture_createSharedMachPort,
+    &_WMTRemoteLayerContextId,
+    &_WMTHostRemoteLayer,
+    &_WMTSetRemoteLayerFrame,
+    &_MTLDevice_retainRasterizationRateMap,
+    &_MTLDevice_rateMapInversePositions,
+    &_MTLDevice_newBaseFoveation,
+    &_MTLDevice_newStereoRateMap,
 };
 #endif
