@@ -70,7 +70,8 @@ build_threshold_foveation() {
   tf=$(mktemp -d "${RUNNER_TEMP:-/tmp}/threshold-foveation.XXXXXX")
   clone_input https://github.com/NikNakk/threshold-foveation.git 7265ebc54f754253f99fff6daf869dedebefdd8e "$work/threshold-foveation"
   cmake -S "$work/threshold-foveation" -B "$work/threshold-foveation-build" -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$tf" -DBUILD_TESTING=OFF
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$tf" -DBUILD_TESTING=OFF \
+    ${FOVEATION_ARCHITECTURES:+-DCMAKE_OSX_ARCHITECTURES="$FOVEATION_ARCHITECTURES"}
   cmake --build "$work/threshold-foveation-build" --parallel 3
   cmake --install "$work/threshold-foveation-build"
   test -f "$tf/lib/libthreshold_foveation.1.dylib"
@@ -205,7 +206,17 @@ dxmt)
   shasum -a 256 "$work/wine.tar.gz" >> "$PREFIX/build-inputs.txt"
   tar -xzf "$work/wine.tar.gz" -C "$work/wine"
   clone_input https://github.com/llvm/llvm-project.git llvmorg-15.0.7 "$work/llvm-source"
+  llvm_architectures=
+  if [[ "$PLATFORM" == macos-arm64 ]]; then
+    # The arm64 half cross-builds on an Intel runner while GitHub's arm64 macOS runners
+    # are rarely available. LLVM runs its own tablegen during the build, so it builds
+    # universal: the x86_64 slice runs here, and the arm64 slice links into winemetal.so.
+    # Revert to a native arm64 runner (forks.json) and drop this once they are reliable.
+    [[ "$(uname -m)" == arm64 ]] || llvm_architectures='x86_64;arm64'
+    export FOVEATION_ARCHITECTURES=arm64
+  fi
   cmake -S "$work/llvm-source/llvm" -B "$work/llvm-build" -G Ninja \
+    ${llvm_architectures:+-DCMAKE_OSX_ARCHITECTURES="$llvm_architectures"} \
     -DCMAKE_INSTALL_PREFIX="$work/llvm" -DCMAKE_BUILD_TYPE=Release \
     -DLLVM_ENABLE_ASSERTIONS=ON -DLLVM_ENABLE_ZSTD=OFF -DLLVM_TARGETS_TO_BUILD= \
     -DLLVM_BUILD_TOOLS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF \
@@ -237,6 +248,8 @@ dxmt)
     ninja -C "$work/build" src/winemetal/unix/winemetal.so
     mkdir -p "$PREFIX/aarch64-unix"
     cp "$work/build/src/winemetal/unix/winemetal.so" "$PREFIX/aarch64-unix/"
+    lipo "$PREFIX/aarch64-unix/winemetal.so" -verify_arch arm64
+    lipo "$tf/lib/libthreshold_foveation.1.dylib" -verify_arch arm64
     otool -L "$PREFIX/aarch64-unix/winemetal.so" | grep -q '@rpath/libthreshold_foveation.1.dylib'
     grep -q DXMT_STAY_WARPED "$PREFIX/aarch64-unix/winemetal.so"
     cp "$tf/lib/libthreshold_foveation.1.dylib" "$PREFIX/aarch64-unix/"
