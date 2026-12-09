@@ -12,6 +12,9 @@ done
 if [[ -d licenses ]]; then cp -R licenses/. "$PREFIX/licenses/"; fi
 if [[ -f docs/license.rst ]]; then cp docs/license.rst "$PREFIX/licenses/"; fi
 if [[ "$PLATFORM" == macos-arm64 ]]; then expected_arch=arm64; else expected_arch=x86_64; fi
+# DXMT's arm64 half cross-builds on an Intel runner while GitHub's arm64 macOS runners
+# rarely pick up jobs. Drop this exception with the runner change in forks.json.
+if [[ "$COMPONENT" == dxmt && "$PLATFORM" == macos-arm64 ]]; then expected_arch=x86_64; fi
 [[ "$(uname -m)" == "$expected_arch" ]] || { echo "Wrong runner architecture" >&2; exit 1; }
 export MACOSX_DEPLOYMENT_TARGET=14.0
 if [[ "$(uname -s)" == Darwin ]]; then
@@ -205,24 +208,10 @@ dxmt)
   curl --fail --location --retry 3 https://github.com/3Shain/wine/releases/download/v8.16-3shain/wine.tar.gz -o "$work/wine.tar.gz"
   shasum -a 256 "$work/wine.tar.gz" >> "$PREFIX/build-inputs.txt"
   tar -xzf "$work/wine.tar.gz" -C "$work/wine"
-  clone_input https://github.com/llvm/llvm-project.git llvmorg-15.0.7 "$work/llvm-source"
-  llvm_architectures=
-  if [[ "$PLATFORM" == macos-arm64 ]]; then
-    # The arm64 half cross-builds on an Intel runner while GitHub's arm64 macOS runners
-    # are rarely available. LLVM runs its own tablegen during the build, so it builds
-    # universal: the x86_64 slice runs here, and the arm64 slice links into winemetal.so.
-    # Revert to a native arm64 runner (forks.json) and drop this once they are reliable.
-    [[ "$(uname -m)" == arm64 ]] || llvm_architectures='x86_64;arm64'
-    export FOVEATION_ARCHITECTURES=arm64
-  fi
-  cmake -S "$work/llvm-source/llvm" -B "$work/llvm-build" -G Ninja \
-    ${llvm_architectures:+-DCMAKE_OSX_ARCHITECTURES="$llvm_architectures"} \
-    -DCMAKE_INSTALL_PREFIX="$work/llvm" -DCMAKE_BUILD_TYPE=Release \
-    -DLLVM_ENABLE_ASSERTIONS=ON -DLLVM_ENABLE_ZSTD=OFF -DLLVM_TARGETS_TO_BUILD= \
-    -DLLVM_BUILD_TOOLS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF \
-    -DCMAKE_CXX_FLAGS=-D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23
-  cmake --build "$work/llvm-build" --parallel 3
-  cmake --install "$work/llvm-build"
+  if [[ "$PLATFORM" == macos-arm64 ]]; then export FOVEATION_ARCHITECTURES=arm64; fi
+  llvm_prefix="${THRESHOLD_LLVM_PREFIX:-$work/llvm}"
+  source "$(dirname "${BASH_SOURCE[0]}")/dxmt-llvm.sh"
+  build_dxmt_llvm "$llvm_prefix"
   build_threshold_foveation
   if [[ "$PLATFORM" == macos-arm64 ]]; then
     # CrossOver Preview's FEX runner runs Wine as arm64, so it loads an arm64 winemetal.so
@@ -244,7 +233,7 @@ dxmt)
       '[host_machine]' "system = 'windows'" "cpu_family = 'aarch64'" "cpu = 'aarch64'" "endian = 'little'" \
       > "$work/aarch64-unix.txt"
     meson setup "$work/build" --cross-file "$work/aarch64-unix.txt" --buildtype release \
-      -Dnative_llvm_path="$work/llvm" -Dwine_install_path="$stub" -Dthreshold_foveation_root="$tf"
+      -Dnative_llvm_path="$llvm_prefix" -Dwine_install_path="$stub" -Dthreshold_foveation_root="$tf"
     ninja -C "$work/build" src/winemetal/unix/winemetal.so
     mkdir -p "$PREFIX/aarch64-unix"
     cp "$work/build/src/winemetal/unix/winemetal.so" "$PREFIX/aarch64-unix/"
@@ -256,7 +245,7 @@ dxmt)
     exit 0  # nothing follows the component case
   fi
   meson setup "$work/build" --cross-file build-win64.txt --buildtype release --prefix "$work/install" \
-    -Dnative_llvm_path="$work/llvm" -Dwine_install_path="$work/wine" -Dwine_builtin_dll=true \
+    -Dnative_llvm_path="$llvm_prefix" -Dwine_install_path="$work/wine" -Dwine_builtin_dll=true \
     -Dthreshold_foveation_root="$tf"
   meson compile -C "$work/build"
   meson install -C "$work/build"
