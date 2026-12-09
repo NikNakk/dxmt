@@ -32,13 +32,15 @@ clone_input() {
 }
 # The shared foveation library (v0.6.0: process profile sharing, API level 6) that
 # Monado's angular profiles, DXMT's rate maps and KosmicKrisp's implicit foveation link.
+# It installs outside the source tree: Meson rejects absolute include paths inside it.
 build_threshold_foveation() {
+  tf=$(mktemp -d "${RUNNER_TEMP:-/tmp}/threshold-foveation.XXXXXX")
   clone_input https://github.com/NikNakk/threshold-foveation.git 7265ebc54f754253f99fff6daf869dedebefdd8e "$work/threshold-foveation"
   cmake -S "$work/threshold-foveation" -B "$work/threshold-foveation-build" -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$work/tf" -DBUILD_TESTING=OFF
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$tf" -DBUILD_TESTING=OFF
   cmake --build "$work/threshold-foveation-build" --parallel 3
   cmake --install "$work/threshold-foveation-build"
-  test -f "$work/tf/lib/libthreshold_foveation.1.dylib"
+  test -f "$tf/lib/libthreshold_foveation.1.dylib"
   mkdir -p "$PREFIX/licenses/threshold-foveation"
   cp "$work/threshold-foveation/LICENSE.MIT" "$work/threshold-foveation/COPYING.LIB" "$work/threshold-foveation/NOTICE" \
     "$PREFIX/licenses/threshold-foveation/"
@@ -52,7 +54,7 @@ monado)
   brew install eigen glslang jpeg-turbo libusb molten-vk vulkan-headers vulkan-loader
   build_tag=$(git describe --tags --always --exclude 'threshold-*')
   build_threshold_foveation
-  opts=(-DCMAKE_PREFIX_PATH="$work/tf" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_RPATH='@loader_path/../lib'
+  opts=(-DCMAKE_PREFIX_PATH="$tf" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_RPATH='@loader_path/../lib'
     -DBUILD_TESTING=OFF -DGIT_DESC="$build_tag" -DXRT_FEATURE_SERVICE=ON
     -DXRT_HAVE_OPENGLES=OFF -DXRT_HAVE_SDL2=OFF -DXRT_MODULE_MONADO_GUI=OFF
     -DXRT_FEATURE_WINDOW_PEEK=OFF -DXRT_FEATURE_DEBUG_GUI=OFF -DXRT_FEATURE_CLIENT_DEBUG_GUI=OFF
@@ -77,6 +79,8 @@ monado)
     test -x "$PREFIX/bin/monado-service-xpc-control"
   fi
   test -f "$PREFIX/lib/libopenxr_monado.dylib"
+  # The installed service and runtime find it through their @loader_path/../lib rpath.
+  cp "$tf/lib/libthreshold_foveation.1.dylib" "$PREFIX/lib/"
   # Supply the client loaders as runtime files, independent of developer prefixes.
   clone_input https://github.com/KhronosGroup/OpenXR-SDK.git f2448a8797c85814aa892efc1ab8707900fbcc78 "$work/OpenXR-SDK"
   cmake -S "$work/OpenXR-SDK" -B "$work/openxr-build" -G Ninja \
@@ -117,21 +121,17 @@ kosmickrisp)
   build_threshold_foveation
   meson setup "$work/build" --prefix "$PREFIX" --buildtype release -Dplatforms=macos \
     -Dvulkan-drivers=kosmickrisp -Dgallium-drivers= -Dopengl=false -Dzstd=disabled --prefer-static \
-    -Dthreshold-foveation-root="$work/tf"
+    -Dthreshold-foveation-root="$tf"
   meson compile -C "$work/build"
   meson install -C "$work/build"
   test -n "$(find "$PREFIX" -name '*kosmickrisp*.json' -print -quit)"
-  # Zink's Metal interop and surfaceless fixes currently live on a separate
-  # Mesa branch. Build its pinned source independently of the Vulkan driver.
+  # meson install drops the build rpath; packaging finds the library in the prefix.
+  cp "$tf/lib/libthreshold_foveation.1.dylib" "$PREFIX/lib/"
+  # The release branch carries Zink's Metal interop and surfaceless fixes, so Zink
+  # builds from the same source as the driver.
   # Zink builds GL, whose GLSL preprocessor needs a newer bison than macOS ships.
   export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
-  zink_revision=7dd363ca8deb91ba9aa95c7a1cf41c79fc4672a6
-  git fetch origin "$zink_revision"
-  git worktree add --detach "$work/zink-source" "$zink_revision"
-  git -C "$work/zink-source" apply "$root/scripts/threshold-release/zink-local.patch"
-  printf 'zink-patch %s\n' "$(shasum -a 256 "$root/scripts/threshold-release/zink-local.patch" | cut -d ' ' -f 1)" >> "$PREFIX/build-inputs.txt"
-  printf '%s %s\n' https://github.com/NikNakk/mesa "$zink_revision" >> "$PREFIX/build-inputs.txt"
-  meson setup "$work/zink-build" "$work/zink-source" --buildtype release \
+  meson setup "$work/zink-build" "$root" --buildtype release \
     -Dplatforms=macos -Dgallium-drivers=zink -Dvulkan-drivers= -Degl=enabled \
     -Dgles1=disabled -Dgles2=enabled -Dopengl=true -Dglx=disabled -Dgbm=disabled -Dllvm=disabled \
     -Dc_link_args="-Wl,-rpath,$(brew --prefix)/lib" -Dcpp_link_args="-Wl,-rpath,$(brew --prefix)/lib"
@@ -182,7 +182,7 @@ dxmt)
   build_threshold_foveation
   meson setup "$work/build" --cross-file build-win64.txt --buildtype release --prefix "$work/install" \
     -Dnative_llvm_path="$work/llvm" -Dwine_install_path="$work/wine" -Dwine_builtin_dll=true \
-    -Dthreshold_foveation_root="$work/tf"
+    -Dthreshold_foveation_root="$tf"
   meson compile -C "$work/build"
   meson install -C "$work/build"
   if [[ "$PLATFORM" == windows-x86_64 ]]; then
@@ -192,7 +192,7 @@ dxmt)
     cp -R "$work/install/x86_64-unix" "$PREFIX/"
     test -f "$PREFIX/x86_64-unix/winemetal.so"
     otool -L "$PREFIX/x86_64-unix/winemetal.so" | grep -q '@rpath/libthreshold_foveation.1.dylib'
-    cp "$work/tf/lib/libthreshold_foveation.1.dylib" "$PREFIX/x86_64-unix/"
+    cp "$tf/lib/libthreshold_foveation.1.dylib" "$PREFIX/x86_64-unix/"
   fi
   ;;
 macos-wine-xr)
