@@ -32,6 +32,39 @@ clone_input() {
 }
 # The shared foveation library (v0.6.0: process profile sharing, API level 6) that
 # Monado's angular profiles, DXMT's rate maps and KosmicKrisp's implicit foveation link.
+# An arm64 link-only stub of a Wine Unix library, made from an x86_64 build's exports and
+# carrying the same install name. FEX runners' arm64 modules link against these; the
+# runner's own aarch64-unix libraries satisfy the bindings at load. Never packaged.
+link_stub() {
+  python3 -I - "$1" "$2" <<'PY'
+import pathlib, re, subprocess, sys, tempfile
+source, output = sys.argv[1], pathlib.Path(sys.argv[2])
+kinds = {}
+for line in subprocess.check_output(['nm', '-gU', source], text=True).splitlines():
+    fields = line.split()
+    if len(fields) == 3:
+        kinds[fields[2]] = fields[1]
+if not kinds:
+    sys.exit('no exports in ' + source)
+lines = ['.text', '.p2align 2']
+for name, kind in kinds.items():
+    if not re.fullmatch(r'_[A-Za-z_][A-Za-z0-9_$.]*', name):
+        sys.exit('unexpected export ' + name)
+    if kind not in 'DSB':
+        lines += [f'.globl "{name}"', f'"{name}":', '  ret']
+lines += ['.data', '.p2align 3']
+for name, kind in kinds.items():
+    if kind in 'DSB':
+        lines += [f'.globl "{name}"', f'"{name}":', '  .quad 0']
+output.parent.mkdir(parents=True, exist_ok=True)
+with tempfile.TemporaryDirectory() as temporary:
+    assembly = pathlib.Path(temporary) / 'stub.s'
+    assembly.write_text('\n'.join(lines) + '\n')
+    subprocess.run(['clang', '-arch', 'arm64', '-dynamiclib', '-o', str(output), str(assembly),
+                    '-Wl,-install_name,@rpath/' + output.name], check=True)
+PY
+}
+
 # It installs outside the source tree: Meson rejects absolute include paths inside it.
 build_threshold_foveation() {
   tf=$(mktemp -d "${RUNNER_TEMP:-/tmp}/threshold-foveation.XXXXXX")
@@ -180,6 +213,35 @@ dxmt)
   cmake --build "$work/llvm-build" --parallel 3
   cmake --install "$work/llvm-build"
   build_threshold_foveation
+  if [[ "$PLATFORM" == macos-arm64 ]]; then
+    # CrossOver Preview's FEX runner runs Wine as arm64, so it loads an arm64 winemetal.so
+    # from aarch64-unix. Only that Unix half is built: the cross file names an aarch64 Wine
+    # host, and its PE compiler only satisfies configure. The Wine it links against is a
+    # stub of the runner's aarch64-unix libraries, made from this Wine's x86_64 exports.
+    stub="$work/wine-arm64"
+    mkdir -p "$stub/bin" "$stub/lib/wine/aarch64-windows"
+    cp "$work/wine/bin/winebuild" "$stub/bin/"
+    for library in libwinecrt0.a libntdll.a libdbghelp.a; do
+      cp "$work/wine/lib/wine/x86_64-windows/$library" "$stub/lib/wine/aarch64-windows/"
+    done
+    for library in ntdll.so winemac.so; do
+      link_stub "$work/wine/lib/wine/x86_64-unix/$library" "$stub/lib/wine/aarch64-unix/$library"
+    done
+    printf '%s\n' '[binaries]' "c = 'x86_64-w64-mingw32-gcc'" "cpp = 'x86_64-w64-mingw32-g++'" \
+      "ar = 'x86_64-w64-mingw32-ar'" "strip = 'x86_64-w64-mingw32-strip'" "windres = 'x86_64-w64-mingw32-windres'" \
+      '[properties]' 'needs_exe_wrapper = true' \
+      '[host_machine]' "system = 'windows'" "cpu_family = 'aarch64'" "cpu = 'aarch64'" "endian = 'little'" \
+      > "$work/aarch64-unix.txt"
+    meson setup "$work/build" --cross-file "$work/aarch64-unix.txt" --buildtype release \
+      -Dnative_llvm_path="$work/llvm" -Dwine_install_path="$stub" -Dthreshold_foveation_root="$tf"
+    ninja -C "$work/build" src/winemetal/unix/winemetal.so
+    mkdir -p "$PREFIX/aarch64-unix"
+    cp "$work/build/src/winemetal/unix/winemetal.so" "$PREFIX/aarch64-unix/"
+    otool -L "$PREFIX/aarch64-unix/winemetal.so" | grep -q '@rpath/libthreshold_foveation.1.dylib'
+    grep -q DXMT_STAY_WARPED "$PREFIX/aarch64-unix/winemetal.so"
+    cp "$tf/lib/libthreshold_foveation.1.dylib" "$PREFIX/aarch64-unix/"
+    exit 0  # nothing follows the component case
+  fi
   meson setup "$work/build" --cross-file build-win64.txt --buildtype release --prefix "$work/install" \
     -Dnative_llvm_path="$work/llvm" -Dwine_install_path="$work/wine" -Dwine_builtin_dll=true \
     -Dthreshold_foveation_root="$tf"

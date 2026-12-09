@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: [{"platform": "macos-x86_64", "os": "macos-15-intel", "role": "wine-unix"}, {"platform": "windows-x86_64", "os": "macos-15-intel", "role": "wine-dlls"}]
+        include: [{"platform": "macos-arm64", "os": "macos-15", "role": "wine-unix"}, {"platform": "macos-x86_64", "os": "macos-15-intel", "role": "wine-unix"}, {"platform": "windows-x86_64", "os": "macos-15-intel", "role": "wine-dlls"}]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     env:
