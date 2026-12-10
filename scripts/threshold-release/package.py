@@ -233,7 +233,7 @@ def manifest(component, version, commit, workflow_run, artifacts, output, build_
         raise ValueError('Missing or duplicate platforms')
     required = {
         'threshold-runtime': {'macos-arm64'},
-        'monado': {'macos-arm64', 'macos-x86_64'}, 'kosmickrisp': {'macos-arm64'},
+        'monado': {'macos-arm64', 'macos-x86_64'}, 'kosmickrisp': {'macos-arm64', 'macos-x86_64', 'windows-x86_64'},
         'xrizer': {'macos-arm64', 'windows-x86_64'}, 'klepton': {'macos-arm64'},
         # macos-arm64 is winemetal.so's arm64 Unix half for CrossOver Preview's FEX runner.
         'dxmt': {'macos-arm64', 'macos-x86_64', 'windows-x86_64'}, 'wine': {'macos-x86_64'},
