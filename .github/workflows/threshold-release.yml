@@ -15,7 +15,80 @@ concurrency:
   group: threshold-release-${{ github.ref }}-${{ inputs.version }}
   cancel-in-progress: false
 jobs:
+  seed-llvm:
+    if: github.repository == 'NikNakk/dxmt' && vars.THRESHOLD_LLVM_ARM64_URL == ''
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    outputs:
+      arm64_url: ${{ steps.publish.outputs.arm64_url }}
+      arm64_sha256: ${{ steps.publish.outputs.arm64_sha256 }}
+      x86_64_url: ${{ steps.publish.outputs.x86_64_url }}
+      x86_64_sha256: ${{ steps.publish.outputs.x86_64_sha256 }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Restore cached arm64 LLVM 15
+        id: arm64
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/dxmt-llvm
+          key: dxmt-llvm-arm64-macos-15-intel-seed
+          restore-keys: |
+            dxmt-llvm-arm64-macos-15-intel-
+      - name: Pack arm64 LLVM 15
+        run: |
+          set -euo pipefail
+          mkdir -p llvm-dist
+          if [[ -f "${RUNNER_TEMP}/dxmt-llvm/lib/libLLVMCore.a" ]]; then
+            lipo "${RUNNER_TEMP}/dxmt-llvm/lib/libLLVMCore.a" -verify_arch arm64
+            rm -f "${RUNNER_TEMP}/dxmt-llvm/threshold-llvm.txt"
+            tar -cJf llvm-dist/dxmt-llvm-15.0.7-macos-arm64.tar.xz -C "${RUNNER_TEMP}/dxmt-llvm" .
+          fi
+          rm -rf "${RUNNER_TEMP}/dxmt-llvm"
+      - name: Restore cached x86_64 LLVM 15
+        id: x86_64
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/dxmt-llvm
+          key: dxmt-llvm-x86_64-macos-15-intel-seed
+          restore-keys: |
+            dxmt-llvm-x86_64-macos-15-intel-
+      - name: Pack x86_64 LLVM 15
+        run: |
+          set -euo pipefail
+          if [[ -f "${RUNNER_TEMP}/dxmt-llvm/lib/libLLVMCore.a" ]]; then
+            lipo "${RUNNER_TEMP}/dxmt-llvm/lib/libLLVMCore.a" -verify_arch x86_64
+            rm -f "${RUNNER_TEMP}/dxmt-llvm/threshold-llvm.txt"
+            tar -cJf llvm-dist/dxmt-llvm-15.0.7-macos-x86_64.tar.xz -C "${RUNNER_TEMP}/dxmt-llvm" .
+          fi
+          rm -rf "${RUNNER_TEMP}/dxmt-llvm"
+      - name: Publish permanent LLVM 15 toolchain release
+        id: publish
+        run: |
+          set -euo pipefail
+          tag=toolchain-llvm-15.0.7
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" -p SHA256SUMS.txt -D llvm-dist --clobber
+          elif [[ -f llvm-dist/dxmt-llvm-15.0.7-macos-arm64.tar.xz && -f llvm-dist/dxmt-llvm-15.0.7-macos-x86_64.tar.xz ]]; then
+            (cd llvm-dist && shasum -a 256 dxmt-llvm-15.0.7-macos-arm64.tar.xz dxmt-llvm-15.0.7-macos-x86_64.tar.xz > SHA256SUMS.txt)
+            gh release create "$tag" llvm-dist/dxmt-llvm-15.0.7-macos-arm64.tar.xz llvm-dist/dxmt-llvm-15.0.7-macos-x86_64.tar.xz llvm-dist/SHA256SUMS.txt \
+              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "DXMT LLVM 15.0.7 static toolchain" \
+              --notes "Prebuilt static LLVM 15.0.7 prefixes for DXMT release builds (macos-arm64 and macos-x86_64)."
+          else
+            exit 0
+          fi
+          arm64_sha=$(awk '/macos-arm64\.tar\.xz$/ {print $1}' llvm-dist/SHA256SUMS.txt)
+          x64_sha=$(awk '/macos-x86_64\.tar\.xz$/ {print $1}' llvm-dist/SHA256SUMS.txt)
+          echo "arm64_url=${base}/dxmt-llvm-15.0.7-macos-arm64.tar.xz" >> "$GITHUB_OUTPUT"
+          echo "arm64_sha256=${arm64_sha}" >> "$GITHUB_OUTPUT"
+          echo "x86_64_url=${base}/dxmt-llvm-15.0.7-macos-x86_64.tar.xz" >> "$GITHUB_OUTPUT"
+          echo "x86_64_sha256=${x64_sha}" >> "$GITHUB_OUTPUT"
   build:
+    needs: seed-llvm
+    if: always() && (needs.seed-llvm.result == 'success' || needs.seed-llvm.result == 'skipped')
     strategy:
       fail-fast: false
       matrix:
@@ -25,6 +98,7 @@ jobs:
     env:
       COMPONENT: 'dxmt'
       PLATFORM: ${{ matrix.platform }}
+      EXTRA_PLATFORM: ${{ matrix.extra_platform }}
       DISPATCH_VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v7
@@ -50,6 +124,8 @@ jobs:
           with open(os.environ['GITHUB_ENV'], 'a') as stream:
               stream.write('VERSION=' + os.environ['VERSION'] + '\n')
               stream.write('PREFIX=' + os.environ['RUNNER_TEMP'] + '/threshold-prefix\n')
+              if os.environ.get('EXTRA_PLATFORM'):
+                  stream.write('PREFIX_EXTRA=' + os.environ['RUNNER_TEMP'] + '/threshold-prefix-extra\n')
           PY
       # DXMT's static LLVM takes most of its build. The key hashes the LLVM recipe, and
       # only this repository's own runs can write the cache.
@@ -64,6 +140,10 @@ jobs:
         id: build
         env:
           THRESHOLD_LLVM_PREFIX: ${{ runner.temp }}/dxmt-llvm
+          THRESHOLD_LLVM_ARM64_URL: ${{ vars.THRESHOLD_LLVM_ARM64_URL || needs.seed-llvm.outputs.arm64_url }}
+          THRESHOLD_LLVM_ARM64_SHA256: ${{ vars.THRESHOLD_LLVM_ARM64_SHA256 || needs.seed-llvm.outputs.arm64_sha256 }}
+          THRESHOLD_LLVM_X86_64_URL: ${{ vars.THRESHOLD_LLVM_X86_64_URL || needs.seed-llvm.outputs.x86_64_url }}
+          THRESHOLD_LLVM_X86_64_SHA256: ${{ vars.THRESHOLD_LLVM_X86_64_SHA256 || needs.seed-llvm.outputs.x86_64_sha256 }}
         run: bash scripts/threshold-release/build.sh
       # Saved even if a later DXMT step fails, but only once LLVM installed completely.
       - name: Save DXMT's LLVM
@@ -78,6 +158,10 @@ jobs:
         run: |
           python3 scripts/threshold-release/package.py package --component "$COMPONENT" --version "$VERSION" \
             --platform "$PLATFORM" --role "$ROLE" --prefix "$PREFIX" --output dist
+          if [[ -n "${EXTRA_PLATFORM:-}" ]]; then
+            PLATFORM="$EXTRA_PLATFORM" python3 scripts/threshold-release/package.py package --component "$COMPONENT" --version "$VERSION" \
+              --platform "$EXTRA_PLATFORM" --role "$ROLE" --prefix "$PREFIX_EXTRA" --output dist
+          fi
           if [[ "$COMPONENT" == monado ]]; then cp .threshold-build/build-tag "dist/build-tag-$PLATFORM.txt"; fi
       # Public Steam payload uploads remain held while client/SDK terms are reviewed.
       - uses: actions/upload-artifact@v7
