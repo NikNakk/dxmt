@@ -352,6 +352,14 @@ dxmt)
   if [[ "$PLATFORM" == windows-x86_64 ]]; then
     cp -R "$work/install/x86_64-windows" "$PREFIX/"
     test -f "$PREFIX/x86_64-windows/d3d11.dll"
+    meson setup "$work/build32" --cross-file build-win32.txt --buildtype release --prefix "$work/install32" \
+      -Dwine_install_path="$work/wine" -Dwine_builtin_dll=true --strip
+    meson install -C "$work/build32"
+    mkdir -p "$PREFIX/i386-windows"
+    for dll in d3d11 d3d10core dxgi winemetal; do
+      cp "$work/install32/i386-windows/$dll.dll" "$PREFIX/i386-windows/"
+      file "$PREFIX/i386-windows/$dll.dll" | grep 'PE32 executable'
+    done
   else
     cp -R "$work/install/x86_64-unix" "$PREFIX/"
     test -f "$PREFIX/x86_64-unix/winemetal.so"
