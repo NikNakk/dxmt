@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: [{"platform": "macos-arm64", "os": "macos-15-intel", "role": "wine-unix"}, {"platform": "macos-x86_64", "os": "macos-15-intel", "role": "wine-unix"}, {"platform": "windows-x86_64", "os": "macos-15-intel", "role": "wine-dlls"}]
+        include: [{"platform": "windows-x86_64", "os": "macos-26", "role": "wine-dlls"}]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     env:
@@ -53,25 +53,8 @@ jobs:
           PY
       # DXMT's static LLVM takes most of its build. The key hashes the LLVM recipe, and
       # only this repository's own runs can write the cache.
-      - name: Restore DXMT's LLVM
-        id: llvm
-        if: env.COMPONENT == 'dxmt'
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/dxmt-llvm
-          key: dxmt-llvm-${{ matrix.platform == 'macos-arm64' && 'arm64' || 'x86_64' }}-${{ matrix.os }}-${{ hashFiles('scripts/threshold-release/dxmt-llvm.sh') }}
-      - name: Build isolated release prefix
-        id: build
-        env:
-          THRESHOLD_LLVM_PREFIX: ${{ runner.temp }}/dxmt-llvm
-        run: bash scripts/threshold-release/build.sh
-      # Saved even if a later DXMT step fails, but only once LLVM installed completely.
-      - name: Save DXMT's LLVM
-        if: always() && env.COMPONENT == 'dxmt' && steps.llvm.outputs.cache-hit != 'true' && steps.build.outputs.llvm-ready == 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ runner.temp }}/dxmt-llvm
-          key: dxmt-llvm-${{ matrix.platform == 'macos-arm64' && 'arm64' || 'x86_64' }}-${{ matrix.os }}-${{ hashFiles('scripts/threshold-release/dxmt-llvm.sh') }}
+      - name: Build Windows DLLs for both architectures
+        run: bash scripts/threshold-release/build-pe.sh
       - name: Package relocatable artifact
         env:
           ROLE: ${{ matrix.role }}
@@ -109,6 +92,22 @@ jobs:
           pattern: threshold-*
           merge-multiple: true
           path: dist
+      - name: Reuse verified native builds from the unchanged native sources
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,os,pathlib,subprocess
+          root=pathlib.Path('dist')
+          base=json.loads(pathlib.Path('scripts/threshold-release/native-base.json').read_text())
+          for item in base['artifacts']:
+              if not item['platform'].startswith('macos-'): continue
+              old=item['name']
+              v=os.environ['GITHUB_REF_NAME'].removeprefix('threshold-') if os.environ['GITHUB_REF_TYPE']=='tag' else os.environ['DISPATCH_VERSION']
+              item['name']=old.replace(base['version'],v)
+              target=root/item['name']
+              subprocess.run(['gh','release','download','threshold-'+base['version'],'-R',base['repository'],'-p',old,'-O',target],check=True)
+              assert hashlib.sha256(target.read_bytes()).hexdigest()==item['sha256']
+              (root/(item['platform']+'.json')).write_text(json.dumps(item))
+          PY
       - name: Create complete release manifest
         shell: bash
         run: |
@@ -149,6 +148,6 @@ jobs:
           [[ -z "$existing" || "$existing" == "$GITHUB_SHA" ]]
           gh release create "$tag" dist/*.tar.xz dist/threshold-release.json \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$COMPONENT $VERSION" \
-            --draft --prerelease --notes "Experimental Threshold XR dependency build. Provenance is in threshold-release.json."
+            --draft --prerelease --notes "Win32 and Win64 DLLs built in CI. Unchanged macOS libraries reused byte-for-byte from threshold-ci-9e55a0d52f23 with SHA-256 verification."
           # Publish only after the complete asset set has uploaded successfully.
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false

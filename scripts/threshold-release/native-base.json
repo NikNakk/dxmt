@@ -1,0 +1,33 @@
+{
+  "schema": "threshold-xr/release-1",
+  "component": "dxmt",
+  "version": "ci-9e55a0d52f23",
+  "repository": "NikNakk/dxmt",
+  "commit": "9e55a0d52f23cfa51780462add00511d4c5449e6",
+  "built": "2026-12-10T17:26:38Z",
+  "workflow_run": "https://github.com/NikNakk/dxmt/actions/runs/48594260163",
+  "provides": {},
+  "artifacts": [
+    {
+      "name": "dxmt-ci-9e55a0d52f23-macos-arm64.tar.xz",
+      "platform": "macos-arm64",
+      "role": "wine-unix",
+      "sha256": "212a6516365058892ecf26428e9178c3f1f1d0af542c0bbe6a22d0787dfd59e3",
+      "size": 8346388
+    },
+    {
+      "name": "dxmt-ci-9e55a0d52f23-macos-x86_64.tar.xz",
+      "platform": "macos-x86_64",
+      "role": "wine-unix",
+      "sha256": "fa1ba255bb96e79749b463f0f5f47d1381b7594dab1a6d24f7d33c3dc9cf2e0a",
+      "size": 10041372
+    },
+    {
+      "name": "dxmt-ci-9e55a0d52f23-windows-x86_64.tar.xz",
+      "platform": "windows-x86_64",
+      "role": "wine-dlls",
+      "sha256": "0e9989e388812ba3392fb4aa663ebc9632b30eb48f8bbd421e134ac634cc1321",
+      "size": 10399208
+    }
+  ]
+}

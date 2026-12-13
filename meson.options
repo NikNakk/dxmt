@@ -10,3 +10,5 @@ option('enable_nvapi', type : 'boolean', value : false)
 option('enable_nvngx', type : 'boolean', value : false)
 option('enable_d3d12', type : 'boolean', value : false)
 option('threshold_foveation_root', type : 'string', value : '', description : 'Optional Threshold shared Metal foveation library prefix for native bridge')
+
+option('pe_only', type : 'boolean', value : false, description : 'Build Windows DLLs against a separately packaged native winemetal')
