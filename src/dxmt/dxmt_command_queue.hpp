@@ -173,6 +173,8 @@ private:
   uint32_t EncodingThread();
 
   uint32_t WaitForFinishThread();
+  static bool GpuDiagnosticsEnabled();
+  void WaitWithWatchdog(CommandChunk &chunk);
 
   std::atomic_uint64_t ready_for_encode = 1; // we start from 1, so 0 is always coherent
   std::atomic_uint64_t ready_for_commit = 1;

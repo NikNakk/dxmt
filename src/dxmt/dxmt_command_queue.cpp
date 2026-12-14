@@ -23,6 +23,7 @@
 #include "util_env.hpp"
 #include "util_win32_compat.h"
 #include <atomic>
+#include <chrono>
 
 #define ASYNC_ENCODING 1
 
@@ -256,6 +257,42 @@ CommandQueue::EncodingThread() {
   return 0;
 }
 
+// DXMT_GPU_DIAGNOSTICS=1 (see also winemetal_unix.c): poll the frame's command buffer instead of
+// blocking on it, and log the frame number if it is still unfinished 1, 2, 4, 8... seconds after
+// this thread started waiting. The command buffer address matches the DXMT_GPU_WATCHDOG lines.
+bool
+CommandQueue::GpuDiagnosticsEnabled() {
+  static const bool enabled = env::getEnvVar("DXMT_GPU_DIAGNOSTICS") == "1";
+  return enabled;
+}
+
+void
+CommandQueue::WaitWithWatchdog(CommandChunk &chunk) {
+  auto start = std::chrono::steady_clock::now();
+  double next_report = 1.0;
+  bool reported = false;
+  while (chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
+    if (stopped.load()) {
+      chunk.attached_cmdbuf.waitUntilCompleted();
+      break;
+    }
+    Sleep(1);
+    double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (waited >= next_report) {
+      ERR("GPU watchdog: frame ", chunk.frame_, " (command buffer 0x", std::hex, chunk.attached_cmdbuf.handle,
+          std::dec, ") unfinished after ", waited, " s, status ", unsigned(chunk.attached_cmdbuf.status()));
+      while (next_report <= waited)
+        next_report *= 2;
+      reported = true;
+    }
+  }
+  if (reported) {
+    double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    ERR("GPU watchdog: frame ", chunk.frame_, " finished after ", waited, " s, status ",
+        unsigned(chunk.attached_cmdbuf.status()));
+  }
+}
+
 uint32_t
 CommandQueue::WaitForFinishThread() {
   env::setThreadName("dxmt-finish-thread");
@@ -267,7 +304,10 @@ CommandQueue::WaitForFinishThread() {
       break;
     auto &chunk = chunks[internal_seq % kCommandChunkCount];
     if (chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
-      chunk.attached_cmdbuf.waitUntilCompleted();
+      if (GpuDiagnosticsEnabled())
+        WaitWithWatchdog(chunk);
+      else
+        chunk.attached_cmdbuf.waitUntilCompleted();
     }
     if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
       ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
