@@ -17,7 +17,8 @@ concurrency:
 jobs:
   seed-llvm:
     if: github.repository == 'NikNakk/dxmt' && vars.THRESHOLD_LLVM_ARM64_URL == ''
-    runs-on: macos-15-intel
+    # Restores caches written by the former Intel runners; any macOS runner can pack them.
+    runs-on: macos-26
     timeout-minutes: 30
     permissions:
       contents: write
@@ -92,7 +93,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: [{"platform": "macos-arm64", "os": "macos-15-intel", "role": "wine-unix"}, {"platform": "macos-x86_64", "os": "macos-15-intel", "role": "wine-unix"}, {"platform": "windows-x86_64", "os": "macos-15-intel", "role": "wine-dlls"}]
+        include: [{"platform": "macos-arm64", "os": "macos-26", "role": "wine-unix"}, {"platform": "macos-x86_64", "os": "macos-26", "role": "wine-unix"}, {"platform": "windows-x86_64", "os": "macos-26", "role": "wine-dlls"}]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     env:
@@ -131,13 +132,14 @@ jobs:
       # only this repository's own runs can write the cache.
       - name: Restore DXMT's LLVM
         id: llvm
-        if: env.COMPONENT == 'dxmt'
+        if: matrix.role == 'wine-unix'
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/dxmt-llvm
           key: dxmt-llvm-${{ matrix.platform == 'macos-arm64' && 'arm64' || 'x86_64' }}-${{ matrix.os }}-${{ hashFiles('scripts/threshold-release/dxmt-llvm.sh') }}
       - name: Build isolated release prefix
         id: build
+        if: matrix.role == 'wine-unix'
         env:
           THRESHOLD_LLVM_PREFIX: ${{ runner.temp }}/dxmt-llvm
           THRESHOLD_LLVM_ARM64_URL: ${{ vars.THRESHOLD_LLVM_ARM64_URL || needs.seed-llvm.outputs.arm64_url }}
@@ -147,11 +149,15 @@ jobs:
         run: bash scripts/threshold-release/build.sh
       # Saved even if a later DXMT step fails, but only once LLVM installed completely.
       - name: Save DXMT's LLVM
-        if: always() && env.COMPONENT == 'dxmt' && steps.llvm.outputs.cache-hit != 'true' && steps.build.outputs.llvm-ready == 'true'
+        if: always() && matrix.role == 'wine-unix' && steps.llvm.outputs.cache-hit != 'true' && steps.build.outputs.llvm-ready == 'true'
         uses: actions/cache/save@v5
         with:
           path: ${{ runner.temp }}/dxmt-llvm
           key: dxmt-llvm-${{ matrix.platform == 'macos-arm64' && 'arm64' || 'x86_64' }}-${{ matrix.os }}-${{ hashFiles('scripts/threshold-release/dxmt-llvm.sh') }}
+      # Windows DLLs need no LLVM: build-pe.sh cross-builds the i386 and x86_64 sets.
+      - name: Build Windows DLLs for both architectures
+        if: matrix.role == 'wine-dlls'
+        run: bash scripts/threshold-release/build-pe.sh
       - name: Package relocatable artifact
         env:
           ROLE: ${{ matrix.role }}
@@ -174,7 +180,7 @@ jobs:
   publish:
     needs: build
     if: github.repository != 'NikNakk/macos-wine-xr'
-    # Only Python, git and gh: no macOS runner needed, and arm64 macOS runners rarely start.
+    # Only Python, git and gh: no macOS runner needed.
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -233,6 +239,6 @@ jobs:
           [[ -z "$existing" || "$existing" == "$GITHUB_SHA" ]]
           gh release create "$tag" dist/*.tar.xz dist/threshold-release.json \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$COMPONENT $VERSION" \
-            --draft --prerelease --notes "Experimental Threshold XR dependency build. Provenance is in threshold-release.json."
+            --draft --prerelease --notes "Experimental Threshold XR dependency build with Win32 and Win64 DLLs. Provenance is in threshold-release.json."
           # Publish only after the complete asset set has uploaded successfully.
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false

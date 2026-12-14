@@ -21,9 +21,9 @@ if [[ -n "${EXTRA_PLATFORM:-}" ]]; then
   prepare_prefix "$PREFIX_EXTRA"
 fi
 if [[ "$PLATFORM" == macos-arm64 ]]; then expected_arch=arm64; else expected_arch=x86_64; fi
-# DXMT's arm64 half cross-builds on an Intel runner while GitHub's arm64 macOS runners
-# rarely pick up jobs. Drop this exception with the runner change in forks.json.
-if [[ "$COMPONENT" == dxmt && "$PLATFORM" == macos-arm64 ]]; then expected_arch=x86_64; fi
+# DXMT's x86_64 half cross-builds on an arm64 runner: GitHub's Intel macOS runners
+# rarely pick up jobs. Its LLVM and Unix library target x86_64 with -arch.
+if [[ "$COMPONENT" == dxmt && "$PLATFORM" == macos-x86_64 ]]; then expected_arch=arm64; fi
 # KosmicKrisp's x86_64 driver cross-builds on arm64: Homebrew has no Intel bottles of the
 # LLVM it needs at build time, and the driver needs the macOS 26 SDK's Metal 4 headers.
 if [[ "$COMPONENT" == kosmickrisp && "$PLATFORM" == macos-x86_64 ]]; then expected_arch=arm64; fi
@@ -349,7 +349,7 @@ dxmt)
   curl --fail --location --retry 3 https://github.com/3Shain/wine/releases/download/v8.16-3shain/wine.tar.gz -o "$work/wine.tar.gz"
   shasum -a 256 "$work/wine.tar.gz" >> "$PREFIX/build-inputs.txt"
   tar -xzf "$work/wine.tar.gz" -C "$work/wine"
-  if [[ "$PLATFORM" == macos-arm64 ]]; then export FOVEATION_ARCHITECTURES=arm64; fi
+  if [[ "$PLATFORM" == macos-* ]]; then export FOVEATION_ARCHITECTURES=${PLATFORM#macos-}; fi
   llvm_prefix="${THRESHOLD_LLVM_PREFIX:-$work/llvm}"
   source "$(dirname "${BASH_SOURCE[0]}")/dxmt-llvm.sh"
   build_dxmt_llvm "$llvm_prefix"
@@ -393,6 +393,14 @@ dxmt)
   if [[ "$PLATFORM" == windows-x86_64 ]]; then
     cp -R "$work/install/x86_64-windows" "$PREFIX/"
     test -f "$PREFIX/x86_64-windows/d3d11.dll"
+    meson setup "$work/build32" --cross-file build-win32.txt --buildtype release --prefix "$work/install32" \
+      -Dwine_install_path="$work/wine" -Dwine_builtin_dll=true --strip
+    meson install -C "$work/build32"
+    mkdir -p "$PREFIX/i386-windows"
+    for dll in d3d11 d3d10core dxgi winemetal; do
+      cp "$work/install32/i386-windows/$dll.dll" "$PREFIX/i386-windows/"
+      file "$PREFIX/i386-windows/$dll.dll" | grep 'PE32 executable'
+    done
   else
     cp -R "$work/install/x86_64-unix" "$PREFIX/"
     test -f "$PREFIX/x86_64-unix/winemetal.so"
