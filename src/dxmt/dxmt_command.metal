@@ -557,11 +557,32 @@ struct rate_map_relayout_desc {
   return result;
 }
 
+// A stay-warped (foveated) depth texture holds the physical layout; a CPU readback must
+// see the logical image. Point lookup through the rate map's forward tables (as
+// fs_rate_map_unwarp, but nearest: depth must never be blended across edges).
+struct rate_map_readback_desc {
+  uint has_tables;
+};
+
+static uint2 rate_map_readback_texel(device float* tables, constant rate_map_readback_desc& map, uint2 pos) {
+  if (!map.has_tables)
+    return pos;
+  float2 physical = float2(tables[0], tables[1]);
+  float2 logical = float2(tables[2], tables[3]);
+  device float* forward_x = tables + 4 + uint(physical.x) + uint(physical.y);
+  device float* forward_y = forward_x + uint(logical.x) + 1;
+  uint2 cell = uint2(clamp(float2(pos), float2(0), logical - 1));
+  float2 q = float2(0.5 * (forward_x[cell.x] + forward_x[cell.x + 1]), 0.5 * (forward_y[cell.y] + forward_y[cell.y + 1]));
+  return uint2(clamp(floor(q), float2(0), physical - 1));
+}
+
 [[kernel]] void cs_copy_to_buffer_d32s8(
   texture2d<float, access::read> tex_depth [[texture(0)]],
   texture2d<uint, access::read> tex_stencil [[texture(1)]],
   device char* buffer [[buffer(0)]],
   constant linear_texture_desc& desc [[buffer(1)]],
+  device float* tables [[buffer(2)]],
+  constant rate_map_readback_desc& map [[buffer(3)]],
   ushort2 pos [[thread_position_in_grid]]
 ) {
   uint width = tex_depth.get_width();
@@ -570,8 +591,9 @@ struct rate_map_relayout_desc {
                         + pos.y * desc.bytes_per_row;
   if (width > pos.x && height > pos.y) {
     auto dst = reinterpret_cast<device packed_d32s8x24 *>(buffer + buffer_offset);
-    dst->depth = tex_depth.read(pos).x;
-    dst->stencil = tex_stencil.read(pos).x;
+    uint2 src = rate_map_readback_texel(tables, map, uint2(pos));
+    dst->depth = tex_depth.read(src).x;
+    dst->stencil = tex_stencil.read(src).x;
   }
 }
 
@@ -580,6 +602,8 @@ struct rate_map_relayout_desc {
   texture2d<uint, access::read> tex_stencil [[texture(1)]],
   device char* buffer [[buffer(0)]],
   constant linear_texture_desc& desc [[buffer(1)]],
+  device float* tables [[buffer(2)]],
+  constant rate_map_readback_desc& map [[buffer(3)]],
   ushort2 pos [[thread_position_in_grid]]
 ) {
   uint width = tex_depth.get_width();
@@ -588,8 +612,9 @@ struct rate_map_relayout_desc {
                         + pos.y * desc.bytes_per_row;
   if (width > pos.x && height > pos.y) {
     auto dst = reinterpret_cast<device uint *>(buffer + buffer_offset);
-    float depth = tex_depth.read(pos).x;
-    uint stencil = tex_stencil.read(pos).x;
+    uint2 src = rate_map_readback_texel(tables, map, uint2(pos));
+    float depth = tex_depth.read(src).x;
+    uint stencil = tex_stencil.read(src).x;
     *dst = (uint(0xffffff * clamp(depth, 0.0, 1.0)) & 0xffffff) | (stencil << 24);
   }
 }

@@ -4019,6 +4019,12 @@ public:
         UseCopyDestination(staging_dst);
         EmitOP([src_ = std::move(src), dst_ = std::move(staging_dst),
               cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
+          if (src_->rate_map_layout && !cmd.Src.MipLevel) {
+            // Only depth readback is unwarped (DepthStencilBlitContext::copyFromTexture).
+            static bool warned;
+            if (!std::exchange(warned, true))
+              WARN("Rate-map readback: warped colour texture copied to a staging resource without resampling");
+          }
           auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, ResourceAccess::Read);
           auto [dst, dst_offset] = enc.access(dst_->buffer(), 0, dst_->length, ResourceAccess::Write);
           auto offset = cmd.DstOrigin.z * dst_->bytesPerImage + cmd.DstOrigin.y * dst_->bytesPerRow +

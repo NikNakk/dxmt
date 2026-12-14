@@ -323,6 +323,10 @@ RateMapUnwarpContext::supports(WMTPixelFormat format) {
   }
 }
 
+struct rate_map_readback_desc {
+  uint32_t has_tables;
+};
+
 struct rate_map_unwarp_desc {
   float src_origin[2];
   float dst_origin[2];
@@ -616,6 +620,25 @@ DepthStencilBlitContext::copyFromTexture(
   setdesc.bytes.set(temp);
   setdesc.length = sizeof(desc);
   setdesc.index = 1;
+
+  // Stay-warped foveation: the texture holds the rate map's physical layout, and the
+  // readback gives the logical image, as D3D11 requires. The destination stands in for
+  // the tables when there are none; the shader then never reads them.
+  const bool warped = bool(depth_stencil->rate_map_layout) && !level;
+  auto &settables = ctx_.encodeComputeCommand<wmtcmd_compute_setbuffer>();
+  settables.type = WMTComputeCommandSetBuffer;
+  settables.buffer = warped ? WMT::Buffer(depth_stencil->rate_map_layout).handle : dst_->buffer();
+  settables.index = 2;
+  settables.offset = warped ? 0 : dst_offset + dst_sub_offset;
+
+  rate_map_readback_desc map{warped ? 1u : 0u};
+  auto &setmap = ctx_.encodeComputeCommand<wmtcmd_compute_setbytes>();
+  setmap.type = WMTComputeCommandSetBytes;
+  void *map_temp = ctx_.allocate_cpu_heap(sizeof(map), 16);
+  memcpy(map_temp, &map, sizeof(map));
+  setmap.bytes.set(map_temp);
+  setmap.length = sizeof(map);
+  setmap.index = 3;
 
   auto width = depth_stencil->width(depth_view);
   auto height = depth_stencil->height(depth_view);
