@@ -307,16 +307,219 @@ _NSAutoreleasePool_alloc_init(void *obj) {
   return STATUS_SUCCESS;
 }
 
+// Diagnostic (DXMT_GPU_DIAGNOSTICS=1), for GPU faults and hangs:
+//  - command buffers ask Metal for each encoder's execution status, so a failed command buffer
+//    names the encoder that faulted and the ones it affected (DXMT_ENCODER_LABELS=1 names them
+//    by what they do);
+//  - a watchdog reports any command buffer still unfinished 1, 2, 4, 8... seconds after commit,
+//    with its encoders and the events it waits on and signals, and each shared event's current
+//    value (a wait on a value nobody signals is a GPU hang).
+// Output goes to stderr, prefixed DXMT_GPU_. Costs a little GPU and CPU time; off by default.
+
+static int
+gpu_diag_enabled(void) {
+  static int enabled = -1;
+  if (enabled < 0) { const char *v = getenv("DXMT_GPU_DIAGNOSTICS"); enabled = v && v[0] == '1'; }
+  return enabled;
+}
+
+@interface DXMTGpuDiagRecord : NSObject {
+@public
+  id<MTLCommandBuffer> cmdbuf; // not retained: the command buffer owns this record
+  NSMutableArray *encoders;    // retained, for their labels
+  NSMutableArray *events;      // @[event, @(value), @(is_wait)]
+  double commit_time;          // 0 until committed
+  double next_report;          // seconds after commit
+}
+@end
+
+@implementation DXMTGpuDiagRecord
+- (void)dealloc {
+  [encoders release];
+  [events release];
+  [super dealloc];
+}
+@end
+
+static char gpu_diag_key;
+static NSMutableArray *gpu_diag_inflight;
+static NSObject *gpu_diag_lock;
+static dispatch_source_t gpu_diag_timer;
+
+static const char *
+gpu_diag_status_name(MTLCommandBufferStatus status) {
+  switch (status) {
+  case MTLCommandBufferStatusNotEnqueued: return "not enqueued";
+  case MTLCommandBufferStatusEnqueued: return "enqueued";
+  case MTLCommandBufferStatusCommitted: return "committed";
+  case MTLCommandBufferStatusScheduled: return "scheduled";
+  case MTLCommandBufferStatusCompleted: return "completed";
+  case MTLCommandBufferStatusError: return "error";
+  }
+  return "unknown";
+}
+
+static const char *
+gpu_diag_encoder_state(MTLCommandEncoderErrorState state) {
+  switch (state) {
+  case MTLCommandEncoderErrorStateUnknown: return "unknown";
+  case MTLCommandEncoderErrorStateCompleted: return "completed";
+  case MTLCommandEncoderErrorStateAffected: return "affected";
+  case MTLCommandEncoderErrorStatePending: return "pending";
+  case MTLCommandEncoderErrorStateFaulted: return "FAULTED";
+  }
+  return "?";
+}
+
+static DXMTGpuDiagRecord *
+gpu_diag_record(id<MTLCommandBuffer> cmdbuf) {
+  return gpu_diag_enabled() && cmdbuf ? objc_getAssociatedObject(cmdbuf, &gpu_diag_key) : nil;
+}
+
+// Call with gpu_diag_lock held.
+static void
+gpu_diag_describe(DXMTGpuDiagRecord *r, const char *prefix) {
+  unsigned i = 0;
+  for (id<MTLCommandEncoder> encoder in r->encoders) {
+    NSString *label = encoder.label;
+    fprintf(stderr, "%s:   encoder %u: %s\n", prefix, i++, label.length ? label.UTF8String : "(no label)");
+  }
+  for (NSArray *entry in r->events) {
+    id event = entry[0];
+    unsigned long long value = [entry[1] unsignedLongLongValue];
+    BOOL wait = [entry[2] boolValue];
+    if ([event respondsToSelector:@selector(signaledValue)]) {
+      unsigned long long now = [(id<MTLSharedEvent>)event signaledValue];
+      fprintf(stderr, "%s:   %s event %p value %llu (event now at %llu%s)\n", prefix, wait ? "waits for" : "signals",
+              event, value, now, wait && now < value ? ", NOT YET SIGNALLED" : "");
+    } else {
+      fprintf(stderr, "%s:   %s event %p value %llu (not a shared event)\n", prefix, wait ? "waits for" : "signals",
+              event, value);
+    }
+  }
+}
+
+static void
+gpu_diag_tick(void) {
+  double now = CFAbsoluteTimeGetCurrent();
+  @synchronized(gpu_diag_lock) {
+    for (DXMTGpuDiagRecord *r in gpu_diag_inflight) {
+      double age = now - r->commit_time;
+      if (age < r->next_report)
+        continue;
+      while (r->next_report <= age)
+        r->next_report *= 2;
+      fprintf(stderr, "DXMT_GPU_WATCHDOG: command buffer %p unfinished %.1f s after commit (status %s), %lu encoder(s)\n",
+              r->cmdbuf, age, gpu_diag_status_name(r->cmdbuf.status), (unsigned long)r->encoders.count);
+      gpu_diag_describe(r, "DXMT_GPU_WATCHDOG");
+    }
+  }
+  fflush(stderr);
+}
+
+static void
+gpu_diag_init(void) {
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    gpu_diag_lock = [NSObject new];
+    gpu_diag_inflight = [NSMutableArray new];
+    gpu_diag_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_timer(gpu_diag_timer, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), 250 * NSEC_PER_MSEC,
+                              50 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(gpu_diag_timer, ^{ gpu_diag_tick(); });
+    dispatch_resume(gpu_diag_timer);
+    fprintf(stderr, "DXMT_GPU_DIAGNOSTICS: encoder execution status on; watchdog reports command buffers unfinished after 1 s\n");
+  });
+}
+
+static void
+gpu_diag_completed(DXMTGpuDiagRecord *r, id<MTLCommandBuffer> cmdbuf) {
+  double now = CFAbsoluteTimeGetCurrent();
+  @synchronized(gpu_diag_lock) {
+    if (r->commit_time && r->next_report > 1.0)
+      fprintf(stderr, "DXMT_GPU_WATCHDOG: command buffer %p finished %.1f s after commit (status %s)\n", cmdbuf,
+              now - r->commit_time, gpu_diag_status_name(cmdbuf.status));
+    [gpu_diag_inflight removeObjectIdenticalTo:r];
+
+    if (cmdbuf.status == MTLCommandBufferStatusError) {
+      NSError *error = cmdbuf.error;
+      fprintf(stderr, "DXMT_GPU_ERROR: command buffer %p failed: %s (%s %ld)\n", cmdbuf,
+              error.localizedDescription.UTF8String ?: "?", error.domain.UTF8String ?: "?", (long)error.code);
+      NSArray *infos = error.userInfo[MTLCommandBufferEncoderInfoErrorKey];
+      for (id<MTLCommandBufferEncoderInfo> info in infos) {
+        NSString *signposts = [info.debugSignposts componentsJoinedByString:@" > "];
+        fprintf(stderr, "DXMT_GPU_ERROR:   encoder \"%s\": %s%s%s\n", info.label.length ? info.label.UTF8String : "",
+                gpu_diag_encoder_state(info.errorState), signposts.length ? ", signposts " : "",
+                signposts.length ? signposts.UTF8String : "");
+      }
+      if (!infos.count)
+        gpu_diag_describe(r, "DXMT_GPU_ERROR");
+    }
+    [r->encoders removeAllObjects];
+    [r->events removeAllObjects];
+  }
+  fflush(stderr);
+}
+
+static id<MTLCommandBuffer>
+gpu_diag_command_buffer(id<MTLCommandQueue> queue) {
+  gpu_diag_init();
+  MTLCommandBufferDescriptor *descriptor = [MTLCommandBufferDescriptor new];
+  descriptor.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+  id<MTLCommandBuffer> cmdbuf = [queue commandBufferWithDescriptor:descriptor];
+  [descriptor release];
+  if (!cmdbuf)
+    return nil;
+  DXMTGpuDiagRecord *r = [DXMTGpuDiagRecord new];
+  r->cmdbuf = cmdbuf;
+  r->encoders = [NSMutableArray new];
+  r->events = [NSMutableArray new];
+  r->next_report = 1.0;
+  objc_setAssociatedObject(cmdbuf, &gpu_diag_key, r, OBJC_ASSOCIATION_RETAIN);
+  [cmdbuf addCompletedHandler:^(id<MTLCommandBuffer> done) { gpu_diag_completed(r, done); }];
+  [r release];
+  return cmdbuf;
+}
+
+static void
+gpu_diag_add_encoder(id<MTLCommandBuffer> cmdbuf, id encoder) {
+  DXMTGpuDiagRecord *r = gpu_diag_record(cmdbuf);
+  if (!r || !encoder)
+    return;
+  @synchronized(gpu_diag_lock) { [r->encoders addObject:encoder]; }
+}
+
+static void
+gpu_diag_add_event(id<MTLCommandBuffer> cmdbuf, id event, uint64_t value, BOOL wait) {
+  DXMTGpuDiagRecord *r = gpu_diag_record(cmdbuf);
+  if (!r || !event)
+    return;
+  @synchronized(gpu_diag_lock) { [r->events addObject:@[ event, @(value), @(wait) ]]; }
+}
+
+static void
+gpu_diag_will_commit(id<MTLCommandBuffer> cmdbuf) {
+  DXMTGpuDiagRecord *r = gpu_diag_record(cmdbuf);
+  if (!r)
+    return;
+  @synchronized(gpu_diag_lock) {
+    r->commit_time = CFAbsoluteTimeGetCurrent();
+    [gpu_diag_inflight addObject:r];
+  }
+}
+
 static NTSTATUS
 _MTLCommandQueue_commandBuffer(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
-  params->ret = (obj_handle_t)[(id<MTLCommandQueue>)params->handle commandBuffer];
+  id<MTLCommandQueue> queue = (id<MTLCommandQueue>)params->handle;
+  params->ret = (obj_handle_t)(gpu_diag_enabled() ? gpu_diag_command_buffer(queue) : [queue commandBuffer]);
   return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 _MTLCommandBuffer_commit(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
+  gpu_diag_will_commit((id<MTLCommandBuffer>)params->handle);
   [(id<MTLCommandBuffer>)params->handle commit];
   return STATUS_SUCCESS;
 }
@@ -353,6 +556,7 @@ static NTSTATUS
 _MTLCommandBuffer_encodeSignalEvent(void *obj) {
   struct unixcall_generic_obj_obj_uint64_noret *params = obj;
   [(id<MTLCommandBuffer>)params->handle encodeSignalEvent:(id<MTLSharedEvent>)params->arg0 value:params->arg1];
+  gpu_diag_add_event((id<MTLCommandBuffer>)params->handle, (id)params->arg0, params->arg1, NO);
   return STATUS_SUCCESS;
 }
 
@@ -634,6 +838,7 @@ static NTSTATUS
 _MTLCommandBuffer_blitCommandEncoder(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle blitCommandEncoder];
+  gpu_diag_add_encoder((id<MTLCommandBuffer>)params->handle, (id)params->ret);
   return STATUS_SUCCESS;
 }
 
@@ -642,6 +847,7 @@ _MTLCommandBuffer_computeCommandEncoder(void *obj) {
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle
       computeCommandEncoderWithDispatchType:params->arg ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
+  gpu_diag_add_encoder((id<MTLCommandBuffer>)params->handle, (id)params->ret);
   return STATUS_SUCCESS;
 }
 
@@ -817,6 +1023,7 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
     pass_timing_attach((id<MTLCommandBuffer>)params->handle, descriptor, info);
 
   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle renderCommandEncoderWithDescriptor:descriptor];
+  gpu_diag_add_encoder((id<MTLCommandBuffer>)params->handle, (id)params->ret);
 
   [descriptor release];
   return STATUS_SUCCESS;
@@ -3261,6 +3468,7 @@ static NTSTATUS
 _MTLCommandBuffer_encodeWaitForEvent(void *obj) {
   struct unixcall_generic_obj_obj_uint64_noret *params = obj;
   [(id<MTLCommandBuffer>)params->handle encodeWaitForEvent:(id<MTLSharedEvent>)params->arg0 value:params->arg1];
+  gpu_diag_add_event((id<MTLCommandBuffer>)params->handle, (id)params->arg0, params->arg1, YES);
   return STATUS_SUCCESS;
 }
 
@@ -3810,6 +4018,7 @@ _MTLCommandBuffer_blitCommandEncoderWithSampleBuffers(void *obj) {
   }
 
   params->ret = (obj_handle_t)[cmdbuf blitCommandEncoderWithDescriptor:blit_desc];
+  gpu_diag_add_encoder(cmdbuf, (id)params->ret);
 
   [blit_desc release];
   return STATUS_SUCCESS;
