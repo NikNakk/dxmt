@@ -469,6 +469,7 @@ struct linear_texture_desc {
 struct rate_map_unwarp_desc {
   float2 src_origin;
   float2 dst_origin;
+  uint swap_red_blue;
 };
 
 // tables: physical size, logical size, inverse x/y, then the forward x and y tables
@@ -489,7 +490,8 @@ struct rate_map_unwarp_desc {
   float2 f = p - cell;
   float2 q = float2(mix(forward_x[uint(cell.x)], forward_x[uint(cell.x) + 1], f.x),
                     mix(forward_y[uint(cell.y)], forward_y[uint(cell.y) + 1], f.y));
-  return source.sample(linear_pixel, clamp(q, float2(0.5), physical - 0.5));
+  float4 c = source.sample(linear_pixel, clamp(q, float2(0.5), physical - 0.5));
+  return desc.swap_red_blue ? c.bgra : c;
 }
 
 struct rate_map_relayout_desc {

@@ -326,7 +326,20 @@ RateMapUnwarpContext::supports(WMTPixelFormat format) {
 struct rate_map_unwarp_desc {
   float src_origin[2];
   float dst_origin[2];
+  uint32_t swap_red_blue;
 };
+
+// A plain copy between these formats is a bitcast (d3d11_context_impl.cpp), which a
+// resampling copy matches by swapping red and blue.
+static bool
+RedBlueSwapped(WMTPixelFormat a, WMTPixelFormat b) {
+  a = Forget_sRGB(a);
+  b = Forget_sRGB(b);
+  return (a == WMTPixelFormatBGRA8Unorm && b == WMTPixelFormatRGBA8Unorm) ||
+         (a == WMTPixelFormatRGBA8Unorm && b == WMTPixelFormatBGRA8Unorm) ||
+         (a == WMTPixelFormatBGR10A2Unorm && b == WMTPixelFormatRGB10A2Unorm) ||
+         (a == WMTPixelFormatRGB10A2Unorm && b == WMTPixelFormatBGR10A2Unorm);
+}
 
 bool
 RateMapUnwarpContext::copy(
@@ -334,8 +347,9 @@ RateMapUnwarpContext::copy(
     const Rc<Texture> &dst, uint32_t dst_level, uint32_t dst_slice, WMTOrigin dst_origin
 ) {
   auto format = dst->pixelFormat();
+  const bool swap = RedBlueSwapped(src->pixelFormat(), format);
   if (!fs_ || !src->rate_map_layout || src->sampleCount() != 1 || dst->sampleCount() != 1 || src_level || !supports(format) ||
-      Forget_sRGB(src->pixelFormat()) != Forget_sRGB(format)) {
+      (Forget_sRGB(src->pixelFormat()) != Forget_sRGB(format) && !swap)) {
     static bool logged;
     if (!std::exchange(logged, true))
       WARN("Rate-map copy refused: function=", unsigned(bool(fs_)), " samples=", src->sampleCount(), "/", dst->sampleCount(),
@@ -361,15 +375,19 @@ RateMapUnwarpContext::copy(
     return false;
   }
 
-  // Both views use the destination's format, so bytes are preserved across an sRGB pair.
+  // Both views take the destination's sRGB-ness, so bytes are preserved across an sRGB pair;
+  // the source keeps its own format family, which needs no MTLTextureUsagePixelFormatView.
   TextureViewDescriptor view_desc;
   view_desc.type = WMTTextureType2D;
-  view_desc.format = format;
+  view_desc.format = !swap ? format
+                     : Is_sRGBVariant(format) ? Recall_sRGB(Forget_sRGB(src->pixelFormat()))
+                                              : Forget_sRGB(src->pixelFormat());
   view_desc.firstMiplevel = 0;
   view_desc.miplevelCount = 1;
   view_desc.firstArraySlice = src_slice;
   view_desc.arraySize = 1;
   auto src_view = src->createView(view_desc);
+  view_desc.format = format;
   view_desc.firstMiplevel = dst_level;
   view_desc.firstArraySlice = dst_slice;
   auto dst_view = dst->createView(view_desc);
@@ -416,7 +434,7 @@ RateMapUnwarpContext::copy(
   setbuf.index = kCustomBufferArgumentIndex0;
   setbuf.offset = 0;
 
-  rate_map_unwarp_desc desc{{float(src_origin.x), float(src_origin.y)}, {float(dst_origin.x), float(dst_origin.y)}};
+  rate_map_unwarp_desc desc{{float(src_origin.x), float(src_origin.y)}, {float(dst_origin.x), float(dst_origin.y)}, swap ? 1u : 0u};
   auto &setdesc = ctx_.encodeRenderCommand<wmtcmd_render_setbytes>();
   setdesc.type = WMTRenderCommandSetFragmentBytes;
   void *temp = ctx_.allocate_cpu_heap(sizeof(desc), 16);
