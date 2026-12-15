@@ -323,10 +323,27 @@ RateMapUnwarpContext::supports(WMTPixelFormat format) {
   }
 }
 
+struct rate_map_readback_desc {
+  uint32_t has_tables;
+};
+
 struct rate_map_unwarp_desc {
   float src_origin[2];
   float dst_origin[2];
+  uint32_t swap_red_blue;
 };
+
+// A plain copy between these formats is a bitcast (d3d11_context_impl.cpp), which a
+// resampling copy matches by swapping red and blue.
+static bool
+RedBlueSwapped(WMTPixelFormat a, WMTPixelFormat b) {
+  a = Forget_sRGB(a);
+  b = Forget_sRGB(b);
+  return (a == WMTPixelFormatBGRA8Unorm && b == WMTPixelFormatRGBA8Unorm) ||
+         (a == WMTPixelFormatRGBA8Unorm && b == WMTPixelFormatBGRA8Unorm) ||
+         (a == WMTPixelFormatBGR10A2Unorm && b == WMTPixelFormatRGB10A2Unorm) ||
+         (a == WMTPixelFormatRGB10A2Unorm && b == WMTPixelFormatBGR10A2Unorm);
+}
 
 bool
 RateMapUnwarpContext::copy(
@@ -334,8 +351,9 @@ RateMapUnwarpContext::copy(
     const Rc<Texture> &dst, uint32_t dst_level, uint32_t dst_slice, WMTOrigin dst_origin
 ) {
   auto format = dst->pixelFormat();
+  const bool swap = RedBlueSwapped(src->pixelFormat(), format);
   if (!fs_ || !src->rate_map_layout || src->sampleCount() != 1 || dst->sampleCount() != 1 || src_level || !supports(format) ||
-      Forget_sRGB(src->pixelFormat()) != Forget_sRGB(format)) {
+      (Forget_sRGB(src->pixelFormat()) != Forget_sRGB(format) && !swap)) {
     static bool logged;
     if (!std::exchange(logged, true))
       WARN("Rate-map copy refused: function=", unsigned(bool(fs_)), " samples=", src->sampleCount(), "/", dst->sampleCount(),
@@ -361,15 +379,19 @@ RateMapUnwarpContext::copy(
     return false;
   }
 
-  // Both views use the destination's format, so bytes are preserved across an sRGB pair.
+  // Both views take the destination's sRGB-ness, so bytes are preserved across an sRGB pair;
+  // the source keeps its own format family, which needs no MTLTextureUsagePixelFormatView.
   TextureViewDescriptor view_desc;
   view_desc.type = WMTTextureType2D;
-  view_desc.format = format;
+  view_desc.format = !swap ? format
+                     : Is_sRGBVariant(format) ? Recall_sRGB(Forget_sRGB(src->pixelFormat()))
+                                              : Forget_sRGB(src->pixelFormat());
   view_desc.firstMiplevel = 0;
   view_desc.miplevelCount = 1;
   view_desc.firstArraySlice = src_slice;
   view_desc.arraySize = 1;
   auto src_view = src->createView(view_desc);
+  view_desc.format = format;
   view_desc.firstMiplevel = dst_level;
   view_desc.firstArraySlice = dst_slice;
   auto dst_view = dst->createView(view_desc);
@@ -416,7 +438,7 @@ RateMapUnwarpContext::copy(
   setbuf.index = kCustomBufferArgumentIndex0;
   setbuf.offset = 0;
 
-  rate_map_unwarp_desc desc{{float(src_origin.x), float(src_origin.y)}, {float(dst_origin.x), float(dst_origin.y)}};
+  rate_map_unwarp_desc desc{{float(src_origin.x), float(src_origin.y)}, {float(dst_origin.x), float(dst_origin.y)}, swap ? 1u : 0u};
   auto &setdesc = ctx_.encodeRenderCommand<wmtcmd_render_setbytes>();
   setdesc.type = WMTRenderCommandSetFragmentBytes;
   void *temp = ctx_.allocate_cpu_heap(sizeof(desc), 16);
@@ -598,6 +620,25 @@ DepthStencilBlitContext::copyFromTexture(
   setdesc.bytes.set(temp);
   setdesc.length = sizeof(desc);
   setdesc.index = 1;
+
+  // Stay-warped foveation: the texture holds the rate map's physical layout, and the
+  // readback gives the logical image, as D3D11 requires. The destination stands in for
+  // the tables when there are none; the shader then never reads them.
+  const bool warped = bool(depth_stencil->rate_map_layout) && !level;
+  auto &settables = ctx_.encodeComputeCommand<wmtcmd_compute_setbuffer>();
+  settables.type = WMTComputeCommandSetBuffer;
+  settables.buffer = warped ? WMT::Buffer(depth_stencil->rate_map_layout).handle : dst_->buffer();
+  settables.index = 2;
+  settables.offset = warped ? 0 : dst_offset + dst_sub_offset;
+
+  rate_map_readback_desc map{warped ? 1u : 0u};
+  auto &setmap = ctx_.encodeComputeCommand<wmtcmd_compute_setbytes>();
+  setmap.type = WMTComputeCommandSetBytes;
+  void *map_temp = ctx_.allocate_cpu_heap(sizeof(map), 16);
+  memcpy(map_temp, &map, sizeof(map));
+  setmap.bytes.set(map_temp);
+  setmap.length = sizeof(map);
+  setmap.index = 3;
 
   auto width = depth_stencil->width(depth_view);
   auto height = depth_stencil->height(depth_view);
