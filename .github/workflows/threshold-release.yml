@@ -18,7 +18,7 @@ jobs:
   seed-llvm:
     if: github.repository == 'NikNakk/dxmt' && vars.THRESHOLD_LLVM_ARM64_URL == ''
     # Restores caches written by the former Intel runners; any macOS runner can pack them.
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 30
     permissions:
       contents: write
@@ -93,7 +93,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: [{"platform": "macos-arm64", "os": "macos-26", "role": "wine-unix"}, {"platform": "macos-x86_64", "os": "macos-26", "role": "wine-unix"}, {"platform": "windows-x86_64", "os": "macos-26", "role": "wine-dlls"}]
+        include: [{"platform": "macos-arm64", "os": "xcode-27", "role": "wine-unix"}, {"platform": "macos-x86_64", "os": "xcode-27", "role": "wine-unix"}, {"platform": "windows-x86_64", "os": "xcode-27", "role": "wine-dlls"}]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     env:
