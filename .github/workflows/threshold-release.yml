@@ -179,7 +179,8 @@ jobs:
           retention-days: 7
   publish:
     needs: build
-    if: github.repository != 'NikNakk/macos-wine-xr'
+    # build runs after a skipped seed-llvm; without !cancelled() that skip also skips publish.
+    if: ${{ !cancelled() && needs.build.result == 'success' && github.repository != 'NikNakk/macos-wine-xr' }}
     # Only Python, git and gh: no macOS runner needed.
     runs-on: ubuntu-latest
     permissions:
