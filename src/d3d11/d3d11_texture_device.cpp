@@ -753,8 +753,14 @@ ImportNativeTextureObject(MTLD3D11Device *device, uint64_t object,
   const bool probe_texture=attachment_probe && desc && desc->ArraySize==1 &&
       (desc->SampleDesc.Count==2 || desc->SampleDesc.Count==4) &&
       (desc->Format==DXGI_FORMAT_R8G8B8A8_UNORM || desc->Format==DXGI_FORMAT_R32_TYPELESS);
-  const UINT allowed_bind=D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE |
-      (probe_texture ? D3D11_BIND_DEPTH_STENCIL : 0);
+  // The OpenXR bridge wraps single-sample Metal depth textures as typeless
+  // D3D11 resources, so a DSV and an SRV can share the runtime allocation.
+  const bool depth_import = desc && desc->SampleDesc.Count == 1 &&
+      (desc->BindFlags & D3D11_BIND_DEPTH_STENCIL) &&
+      (desc->Format == DXGI_FORMAT_R32_TYPELESS || desc->Format == DXGI_FORMAT_R32G8X24_TYPELESS ||
+       desc->Format == DXGI_FORMAT_R16_TYPELESS);
+  const UINT allowed_bind = depth_import ? D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE :
+      D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | (probe_texture ? D3D11_BIND_DEPTH_STENCIL : 0);
   if (!object || !desc ||
       desc->Usage != D3D11_USAGE_DEFAULT || desc->CPUAccessFlags || desc->MiscFlags ||
       desc->MipLevels != 1 || (desc->SampleDesc.Count != 1 && !probe_texture) || desc->SampleDesc.Quality ||
