@@ -81,12 +81,190 @@ class MTLD3D11ImmediateContext : public ImmediateContextBase, public IDXMTNative
   bool replay_map_active_=false;
   Com<ReplayProbePacket> replay_packet_;
   std::unordered_set<ID3D11Asynchronous*> replay_queries_;
+
+  struct AutoDepthTrackedDsv {
+    ID3D11Resource *resource_key = nullptr;
+    UINT subresource = 0;
+    Com<ID3D11Texture2D> tex;
+    UINT width = 0;
+    UINT height = 0;
+    UINT sample_count = 1;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    UINT draw_count = 0;
+    FLOAT clear_depth = 1.0f;
+    uint64_t last_seq = 0;
+  };
+  struct AutoDepthSnapshot {
+    Com<ID3D11Texture2D> tex;
+    UINT width = 0;
+    UINT height = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    FLOAT clear_depth = 1.0f;
+    bool valid = false;
+  };
+  static constexpr size_t kAutoDepthMaxTracked = 16;
+  static constexpr UINT kAutoDepthMinDraws = 16;
+  std::array<AutoDepthTrackedDsv, kAutoDepthMaxTracked> auto_depth_tracked_{};
+  std::array<AutoDepthSnapshot, 2> auto_depth_snapshots_{};
+  UINT auto_depth_next_slot_ = 0;
+  uint64_t auto_depth_seq_ = 0;
+  bool auto_depth_in_hook_ = false;
+  bool auto_depth_msaa_logged_ = false;
+  bool auto_depth_active_logged_ = false;
+
+  bool AutoDepthInspectDsv(
+      ID3D11DepthStencilView *pDSV, Com<ID3D11Texture2D> &out_tex,
+      D3D11_TEXTURE2D_DESC &out_desc, UINT &out_subresource
+  ) {
+    if (!pDSV)
+      return false;
+    Com<ID3D11Resource> res;
+    pDSV->GetResource(&res);
+    if (!res)
+      return false;
+    if (FAILED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&out_tex))) || !out_tex)
+      return false;
+    out_tex->GetDesc(&out_desc);
+    if (out_desc.Width < 512 || out_desc.Height < 512)
+      return false;
+    D3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc = {};
+    pDSV->GetDesc(&dsv_desc);
+    UINT mip = 0, slice = 0;
+    switch (dsv_desc.ViewDimension) {
+    case D3D11_DSV_DIMENSION_TEXTURE2D:
+      mip = dsv_desc.Texture2D.MipSlice;
+      break;
+    case D3D11_DSV_DIMENSION_TEXTURE2DARRAY:
+      mip = dsv_desc.Texture2DArray.MipSlice;
+      slice = dsv_desc.Texture2DArray.FirstArraySlice;
+      break;
+    case D3D11_DSV_DIMENSION_TEXTURE2DMS:
+      break;
+    case D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY:
+      slice = dsv_desc.Texture2DMSArray.FirstArraySlice;
+      break;
+    default:
+      return false;
+    }
+    out_subresource = D3D11CalcSubresource(mip, slice, out_desc.MipLevels ? out_desc.MipLevels : 1);
+    return true;
+  }
+
+  AutoDepthTrackedDsv *AutoDepthFindOrInsert(
+      ID3D11Texture2D *tex, const D3D11_TEXTURE2D_DESC &desc, UINT subresource
+  ) {
+    ID3D11Resource *key = tex;
+    AutoDepthTrackedDsv *oldest = &auto_depth_tracked_[0];
+    for (auto &entry : auto_depth_tracked_) {
+      if (entry.resource_key == key && entry.subresource == subresource) {
+        entry.width = desc.Width;
+        entry.height = desc.Height;
+        entry.sample_count = desc.SampleDesc.Count ? desc.SampleDesc.Count : 1;
+        entry.format = desc.Format;
+        return &entry;
+      }
+      if (entry.resource_key == nullptr) {
+        oldest = &entry;
+        break;
+      }
+      if (entry.last_seq < oldest->last_seq) {
+        oldest = &entry;
+      }
+    }
+    oldest->resource_key = key;
+    oldest->subresource = subresource;
+    oldest->tex = tex;
+    oldest->width = desc.Width;
+    oldest->height = desc.Height;
+    oldest->sample_count = desc.SampleDesc.Count ? desc.SampleDesc.Count : 1;
+    oldest->format = desc.Format;
+    oldest->draw_count = 0;
+    oldest->clear_depth = 1.0f;
+    oldest->last_seq = ++auto_depth_seq_;
+    return oldest;
+  }
+
+  bool AutoDepthCopyIntoSlot(AutoDepthSnapshot &slot, const AutoDepthTrackedDsv &src) {
+    if (!src.tex || src.sample_count != 1)
+      return false;
+    if (!slot.tex || slot.width != src.width || slot.height != src.height || slot.format != src.format) {
+      D3D11_TEXTURE2D_DESC desc = {};
+      desc.Width = src.width;
+      desc.Height = src.height;
+      desc.MipLevels = 1;
+      desc.ArraySize = 1;
+      desc.Format = src.format;
+      desc.SampleDesc = {1, 0};
+      desc.Usage = D3D11_USAGE_DEFAULT;
+      desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+      slot.tex = nullptr;
+      if (FAILED(m_parent->CreateTexture2D(&desc, nullptr, &slot.tex)) || !slot.tex) {
+        slot.valid = false;
+        return false;
+      }
+      slot.width = src.width;
+      slot.height = src.height;
+      slot.format = src.format;
+    }
+    CopySubresourceRegion(slot.tex.ptr(), 0, 0, 0, 0, src.tex.ptr(), src.subresource, nullptr);
+    slot.clear_depth = src.clear_depth;
+    slot.valid = true;
+    return true;
+  }
+
+  void AutoDepthOnPreDraw() override {
+    if (auto_depth_in_hook_ || !state_.OutputMerger.DSV)
+      return;
+    auto_depth_in_hook_ = true;
+    Com<ID3D11Texture2D> tex;
+    D3D11_TEXTURE2D_DESC desc = {};
+    UINT subresource = 0;
+    if (AutoDepthInspectDsv(state_.OutputMerger.DSV.ptr(), tex, desc, subresource)) {
+      if (auto *entry = AutoDepthFindOrInsert(tex.ptr(), desc, subresource)) {
+        entry->draw_count++;
+        entry->last_seq = ++auto_depth_seq_;
+      }
+    }
+    auto_depth_in_hook_ = false;
+  }
+
+  void AutoDepthOnPreClearDepth(ID3D11DepthStencilView *pDSV, UINT ClearFlags, FLOAT Depth) override {
+    if (auto_depth_in_hook_ || !pDSV || !(ClearFlags & D3D11_CLEAR_DEPTH))
+      return;
+    auto_depth_in_hook_ = true;
+    Com<ID3D11Texture2D> tex;
+    D3D11_TEXTURE2D_DESC desc = {};
+    UINT subresource = 0;
+    if (AutoDepthInspectDsv(pDSV, tex, desc, subresource)) {
+      if (auto *entry = AutoDepthFindOrInsert(tex.ptr(), desc, subresource)) {
+        if (entry->draw_count >= kAutoDepthMinDraws) {
+          if (entry->sample_count == 1) {
+            AutoDepthCopyIntoSlot(auto_depth_snapshots_[auto_depth_next_slot_], *entry);
+            auto_depth_next_slot_ ^= 1;
+          } else if (!auto_depth_msaa_logged_) {
+            Logger::info(str::format(
+                "DXMT_AUTO_DEPTH: skipping MSAA depth buffer (",
+                entry->width, "x", entry->height, " samples=", entry->sample_count, ")"));
+            auto_depth_msaa_logged_ = true;
+          }
+        }
+        entry->draw_count = 0;
+        entry->clear_depth = Depth;
+        entry->last_seq = ++auto_depth_seq_;
+      }
+    }
+    auto_depth_in_hook_ = false;
+  }
 public:
   MTLD3D11ImmediateContext(MTLD3D11Device *pDevice, CommandQueue &cmd_queue) :
       ImmediateContextBase(pDevice, ctx_state, pDevice->mutex),
       cmd_queue(cmd_queue),
       ctx_state({cmd_queue}),
       d3dmt_(static_cast<ID3D11DeviceContext *>(this), mutex) {
+        auto_depth_enabled_ = (env::getEnvVar("DXMT_AUTO_DEPTH") == "1");
+        if (auto_depth_enabled_) {
+          Logger::info("DXMT_AUTO_DEPTH enabled on immediate context");
+        }
         cmd_queue.ownership_diagnostics = mutex.ownership_diagnostics;
         ignore_map_flag_no_wait_ = Config::getInstance().getOption<bool>("d3d11.ignoreMapFlagNoWait", false);
       }
@@ -812,6 +990,85 @@ public:
       Commit();
     cmd_queue.WaitCPUFence(seq);
   };
+
+  HRESULT
+  GetAutoDepthForEye(
+      UINT Eye, UINT ExpectedWidth, UINT ExpectedHeight,
+      ID3D11Texture2D **ppTexture, FLOAT *pClearDepth
+  ) override {
+    if (ppTexture)
+      *ppTexture = nullptr;
+    if (pClearDepth)
+      *pClearDepth = 1.0f;
+    if (!auto_depth_enabled_ || !ppTexture)
+      return S_FALSE;
+
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
+    auto dims_match = [&](UINT w, UINT h) -> bool {
+      if (ExpectedWidth == 0 || ExpectedHeight == 0)
+        return w >= 512 && h >= 512;
+      int dw = static_cast<int>(w) - static_cast<int>(ExpectedWidth);
+      int dh = static_cast<int>(h) - static_cast<int>(ExpectedHeight);
+      return (dw >= -2 && dw <= 2) && (dh >= -2 && dh <= 2);
+    };
+
+    // 1. Prefer an active (un-cleared) eye-sized depth buffer with enough 3D draws.
+    AutoDepthTrackedDsv *best = nullptr;
+    for (auto &entry : auto_depth_tracked_) {
+      if (!entry.tex || entry.sample_count != 1 || entry.draw_count < kAutoDepthMinDraws)
+        continue;
+      if (!dims_match(entry.width, entry.height))
+        continue;
+      if (!best || entry.draw_count > best->draw_count ||
+          (entry.draw_count == best->draw_count && entry.last_seq > best->last_seq)) {
+        best = &entry;
+      }
+    }
+    if (best) {
+      UINT slot_idx = Eye & 1;
+      auto_depth_in_hook_ = true;
+      bool copied = AutoDepthCopyIntoSlot(auto_depth_snapshots_[slot_idx], *best);
+      auto_depth_in_hook_ = false;
+      best->draw_count = 0;
+      if (copied && auto_depth_snapshots_[slot_idx].tex) {
+        auto &snap = auto_depth_snapshots_[slot_idx];
+        snap.valid = false;
+        *ppTexture = snap.tex.ref();
+        if (pClearDepth)
+          *pClearDepth = snap.clear_depth;
+        if (!auto_depth_active_logged_) {
+          Logger::info(str::format(
+              "DXMT_AUTO_DEPTH: capturing active eye depth ",
+              snap.width, "x", snap.height, " format=", snap.format,
+              " clear_depth=", snap.clear_depth));
+          auto_depth_active_logged_ = true;
+        }
+        return S_OK;
+      }
+    }
+
+    // 2. Fall back to a pre-clear snapshot (for games that reuse one DSV across eyes).
+    const UINT order[2] = {Eye & 1, (Eye ^ 1) & 1};
+    for (UINT idx : order) {
+      auto &snap = auto_depth_snapshots_[idx];
+      if (snap.valid && snap.tex && dims_match(snap.width, snap.height)) {
+        snap.valid = false;
+        *ppTexture = snap.tex.ref();
+        if (pClearDepth)
+          *pClearDepth = snap.clear_depth;
+        if (!auto_depth_active_logged_) {
+          Logger::info(str::format(
+              "DXMT_AUTO_DEPTH: capturing pre-clear snapshot ",
+              snap.width, "x", snap.height, " format=", snap.format,
+              " clear_depth=", snap.clear_depth));
+          auto_depth_active_logged_ = true;
+        }
+        return S_OK;
+      }
+    }
+
+    return S_FALSE;
+  }
 
   void
   Commit() override {

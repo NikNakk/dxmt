@@ -841,6 +841,10 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
     if (unlikely(replay_capture_pending_)) ReplayCaptureMutation();
 
+    if (unlikely(auto_depth_enabled_ && pDepthStencilView && (ClearFlags & D3D11_CLEAR_DEPTH))) {
+      AutoDepthOnPreClearDepth(pDepthStencilView, ClearFlags, Depth);
+    }
+
     ClearDepthStencilView(static_cast<D3D11DepthStencilView*>(pDepthStencilView), ClearFlags, Depth, Stencil);
   }
 
@@ -5106,6 +5110,9 @@ public:
     if (status = FinalizeCurrentRenderPipeline<IndexedDraw>(); status == DrawCallStatus::Invalid) {
       return status;
     }
+    if (unlikely(auto_depth_enabled_ && state_.OutputMerger.DSV)) {
+      AutoDepthOnPreDraw();
+    }
     UpdateVertexBuffer();
     UpdateSOTargets();
     if (dirty_state.any(DirtyState::DepthStencilState)) {
@@ -5423,9 +5430,12 @@ public:
 protected:
   bool replay_capture_pending_ = false;
   bool replay_draw_prepared_ = false;
+  bool auto_depth_enabled_ = false;
   virtual void CaptureReplayDraw(UINT, UINT, bool, INT) {}
   virtual void ReplayCaptureMutation(ID3D11Resource * = nullptr, bool = false) {}
   virtual void RejectReplayDraw() {}
+  virtual void AutoDepthOnPreDraw() {}
+  virtual void AutoDepthOnPreClearDepth(ID3D11DepthStencilView *, UINT, FLOAT) {}
   MTLD3D11Device *device;
   CommandBufferState cmdbuf_state = CommandBufferState::Idle;
   CommandBufferState previous_render_pipeline_state = CommandBufferState::Idle;

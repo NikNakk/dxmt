@@ -229,6 +229,27 @@ extern "C" HRESULT __stdcall D3D11On12CreateDevice(
   return E_NOTIMPL;
 }
 
+extern "C" HRESULT WINAPI DXMTGetAutoDepthForEye(
+    ID3D11Device *pDevice, UINT Eye, UINT ExpectedWidth, UINT ExpectedHeight,
+    ID3D11Texture2D **ppTexture, FLOAT *pClearDepth) {
+  InitReturnPtr(ppTexture);
+  if (pClearDepth)
+    *pClearDepth = 1.0f;
+  if (!pDevice || !ppTexture)
+    return E_INVALIDARG;
+
+  Com<ID3D11DeviceContext> ctx;
+  pDevice->GetImmediateContext(&ctx);
+  if (!ctx)
+    return E_FAIL;
+
+  Com<IMTLD3D11DeviceContext> mtl_ctx;
+  if (FAILED(ctx->QueryInterface(IID_PPV_ARGS(&mtl_ctx))))
+    return E_NOINTERFACE;
+
+  return mtl_ctx->GetAutoDepthForEye(Eye, ExpectedWidth, ExpectedHeight, ppTexture, pClearDepth);
+}
+
 } // namespace dxmt
 
 #ifdef _WIN32
