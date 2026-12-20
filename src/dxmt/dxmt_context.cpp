@@ -608,6 +608,26 @@ ArgumentEncodingContext::resolveTexture(
 };
 
 void
+ArgumentEncodingContext::resolveDepthTexture(
+    Rc<Texture> &&src, TextureViewKey src_view, Rc<Texture> &&dst, TextureViewKey dst_view
+) {
+  assert(!encoder_current);
+  auto encoder_info = allocate<ResolveEncoderData>();
+  encoder_info->type = EncoderType::Resolve;
+  encoder_info->id = nextEncoderId();
+  encoder_info->fence_wait = {};
+  encoder_info->fence_update = {encoder_info->id};
+  encoder_info->is_depth = true;
+  encoder_current = encoder_info;
+
+  encoder_info->src = access(src, src_view, ResourceAccess::Read);
+  encoder_info->dst = access(dst, dst_view, ResourceAccess::Write);
+  dst->rate_map_layout = src->rate_map_layout;
+
+  endPass();
+};
+
+void
 ArgumentEncodingContext::present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata) {
   assert(!encoder_current);
   auto encoder_info = allocate<PresentData>();
@@ -1746,14 +1766,21 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       {
         WMTRenderPassInfo info;
         WMT::InitializeRenderPassInfo(info);
-        info.colors[0].texture = data->src.texture();
-        info.colors[0].load_action = WMTLoadActionLoad;
-        info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
-        info.colors[0].resolve_texture = data->dst.texture();
-        auditAttachment(tbdr_audit,"resolve_source",data->src,WMTLoadActionLoad,WMTStoreActionStoreAndMultisampleResolve,data->dst,0,0,1,seqId,currentFrameId(),data->id);
+        if (data->is_depth) {
+          info.depth.texture = data->src.texture();
+          info.depth.load_action = WMTLoadActionLoad;
+          info.depth.store_action = WMTStoreActionStoreAndMultisampleResolve;
+          info.depth.resolve_texture = data->dst.texture();
+        } else {
+          info.colors[0].texture = data->src.texture();
+          info.colors[0].load_action = WMTLoadActionLoad;
+          info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
+          info.colors[0].resolve_texture = data->dst.texture();
+          auditAttachment(tbdr_audit,"resolve_source",data->src,WMTLoadActionLoad,WMTStoreActionStoreAndMultisampleResolve,data->dst,0,0,1,seqId,currentFrameId(),data->id);
+        }
 
         auto encoder = cmdbuf.renderCommandEncoder(info);
-        encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
+        encoder.setLabel(WMT::String::string(data->is_depth ? "ResolveDepthPass" : "ResolvePass", WMTUTF8StringEncoding));
         data->fence_wait.forEach([&](auto id) { if(tbdr_audit.active)++tbdr_audit.fence_waits; encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
         data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
         encoder.endEncoding();
