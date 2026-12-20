@@ -780,6 +780,12 @@ ImportNativeTextureObject(MTLD3D11Device *device, uint64_t object,
   D3D11_TEXTURE2D_DESC1 final_desc;
   WMTTextureInfo info;
   if (FAILED(CreateMTLTextureDescriptor(device, &requested, &final_desc, &info))) return E_INVALIDARG;
+  if (depth_import) {
+    // External Metal depth swapchain textures from OpenXR/Vulkan do not set
+    // MTLTextureUsagePixelFormatView; D32/D16 DSVs and depth SRVs sample the
+    // native depth format directly without pixel-format reinterpretation.
+    info.usage = (WMTTextureUsage)(info.usage & ~WMTTextureUsagePixelFormatView);
+  }
   auto texture = Rc<Texture>(new Texture(info, device->GetMTLDevice()));
   auto allocation = texture->importNativeObject(object);
   if (!allocation) return E_INVALIDARG;
