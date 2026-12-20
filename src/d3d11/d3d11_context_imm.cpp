@@ -135,17 +135,23 @@ class MTLD3D11ImmediateContext : public ImmediateContextBase, public IDXMTNative
       mip = dsv_desc.Texture2D.MipSlice;
       break;
     case D3D11_DSV_DIMENSION_TEXTURE2DARRAY:
+      if (dsv_desc.Texture2DArray.ArraySize != 1)
+        return false;
       mip = dsv_desc.Texture2DArray.MipSlice;
       slice = dsv_desc.Texture2DArray.FirstArraySlice;
       break;
     case D3D11_DSV_DIMENSION_TEXTURE2DMS:
       break;
     case D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY:
+      if (dsv_desc.Texture2DMSArray.ArraySize != 1)
+        return false;
       slice = dsv_desc.Texture2DMSArray.FirstArraySlice;
       break;
     default:
       return false;
     }
+    if (mip != 0) // The snapshot uses the full resource extent.
+      return false;
     out_subresource = D3D11CalcSubresource(mip, slice, out_desc.MipLevels ? out_desc.MipLevels : 1);
     return true;
   }
@@ -278,8 +284,10 @@ class MTLD3D11ImmediateContext : public ImmediateContextBase, public IDXMTNative
     if (AutoDepthInspectDsv(pDSV, tex, desc, subresource)) {
       if (auto *entry = AutoDepthFindOrInsert(tex.ptr(), desc, subresource)) {
         if (entry->draw_count >= kAutoDepthMinDraws) {
-          AutoDepthCopyIntoSlot(auto_depth_snapshots_[auto_depth_next_slot_], *entry);
-          auto_depth_next_slot_ ^= 1;
+          // A pending eye must survive later clears until the consumer asks for it.
+          auto &pending = auto_depth_snapshots_[auto_depth_next_slot_];
+          if (!pending.valid && AutoDepthCopyIntoSlot(pending, *entry))
+            auto_depth_next_slot_ ^= 1;
         }
         entry->draw_count = 0;
         entry->clear_depth = Depth;
@@ -1045,6 +1053,24 @@ public:
       return (dw >= -2 && dw <= 2) && (dh >= -2 && dh <= 2);
     };
 
+    // Both eyes may have rendered into one DSV before the first Submit.
+    // Consume the saved left eye before copying the still-active right eye.
+    // Never borrow the other eye's slot on a miss.
+    if (Eye > 1)
+      return S_FALSE;
+    auto &pending = auto_depth_snapshots_[Eye];
+    if (pending.valid) {
+      pending.valid = false;
+      if (pending.tex && dims_match(pending.width, pending.height)) {
+        *ppTexture = pending.tex.ref();
+        if (pClearDepth)
+          *pClearDepth = pending.clear_depth;
+        return S_OK;
+      }
+    }
+
+    // With immediate per-eye submission there may be no intervening clear.
+    auto_depth_next_slot_ = Eye ^ 1;
     // 1. Prefer an active (un-cleared) eye-sized depth buffer with enough 3D draws.
     AutoDepthTrackedDsv *best = nullptr;
     for (auto &entry : auto_depth_tracked_) {
@@ -1058,7 +1084,7 @@ public:
       }
     }
     if (best) {
-      UINT slot_idx = Eye & 1;
+      UINT slot_idx = Eye;
       auto_depth_in_hook_ = true;
       bool copied = AutoDepthCopyIntoSlot(auto_depth_snapshots_[slot_idx], *best);
       auto_depth_in_hook_ = false;
@@ -1072,26 +1098,6 @@ public:
         if (!auto_depth_active_logged_) {
           Logger::info(str::format(
               "DXMT_AUTO_DEPTH: capturing active eye depth ",
-              snap.width, "x", snap.height, " format=", snap.format,
-              " clear_depth=", snap.clear_depth));
-          auto_depth_active_logged_ = true;
-        }
-        return S_OK;
-      }
-    }
-
-    // 2. Fall back to a pre-clear snapshot (for games that reuse one DSV across eyes).
-    const UINT order[2] = {Eye & 1, (Eye ^ 1) & 1};
-    for (UINT idx : order) {
-      auto &snap = auto_depth_snapshots_[idx];
-      if (snap.valid && snap.tex && dims_match(snap.width, snap.height)) {
-        snap.valid = false;
-        *ppTexture = snap.tex.ref();
-        if (pClearDepth)
-          *pClearDepth = snap.clear_depth;
-        if (!auto_depth_active_logged_) {
-          Logger::info(str::format(
-              "DXMT_AUTO_DEPTH: capturing pre-clear snapshot ",
               snap.width, "x", snap.height, " format=", snap.format,
               " clear_depth=", snap.clear_depth));
           auto_depth_active_logged_ = true;
