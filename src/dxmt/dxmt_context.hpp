@@ -279,6 +279,7 @@ struct ClearEncoderData : EncoderData {
 struct ResolveEncoderData : EncoderData {
   TextureViewRef src;
   TextureViewRef dst;
+  bool is_depth = false;
 };
 
 class Presenter;
@@ -750,6 +751,7 @@ public:
       Rc<Texture> &&texture, uint64_t viewId, unsigned arrayLength, unsigned flag, float depth, uint8_t stencil
   );
   void resolveTexture(Rc<Texture> &&src, TextureViewKey src_view, Rc<Texture> &&dst, TextureViewKey dst_view);
+  void resolveDepthTexture(Rc<Texture> &&src, TextureViewKey src_view, Rc<Texture> &&dst, TextureViewKey dst_view);
 
   // Encode-thread state. Each render pass retains its own immutable snapshot.
   WMT::Reference<WMT::Object> rasterization_rate_map;

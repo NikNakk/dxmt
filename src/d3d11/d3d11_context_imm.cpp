@@ -185,7 +185,7 @@ class MTLD3D11ImmediateContext : public ImmediateContextBase, public IDXMTNative
   }
 
   bool AutoDepthCopyIntoSlot(AutoDepthSnapshot &slot, const AutoDepthTrackedDsv &src) {
-    if (!src.tex || src.sample_count != 1)
+    if (!src.tex || src.sample_count == 0)
       return false;
     if (!slot.tex || slot.width != src.width || slot.height != src.height || slot.format != src.format) {
       D3D11_TEXTURE2D_DESC desc = {};
@@ -206,7 +206,47 @@ class MTLD3D11ImmediateContext : public ImmediateContextBase, public IDXMTNative
       slot.height = src.height;
       slot.format = src.format;
     }
-    CopySubresourceRegion(slot.tex.ptr(), 0, 0, 0, 0, src.tex.ptr(), src.subresource, nullptr);
+    if (src.sample_count == 1) {
+      CopySubresourceRegion(slot.tex.ptr(), 0, 0, 0, 0, src.tex.ptr(), src.subresource, nullptr);
+    } else {
+      // Hardware Metal multisample depth resolve (sample 0) into the 1x snapshot texture.
+      auto *src_common = static_cast<D3D11ResourceCommon *>(static_cast<ID3D11Resource *>(src.tex.ptr()));
+      auto *dst_common = static_cast<D3D11ResourceCommon *>(static_cast<ID3D11Resource *>(slot.tex.ptr()));
+      if (!src_common || !dst_common || !src_common->texture() || !dst_common->texture()) {
+        slot.valid = false;
+        return false;
+      }
+      InvalidateCurrentPass();
+      EmitOP([src_tex = src_common->texture(),
+              dst_tex = dst_common->texture(),
+              src_slice = src.subresource](ArgumentEncodingContext &enc) mutable {
+        TextureViewDescriptor src_view_desc;
+        src_view_desc.format = src_tex->pixelFormat();
+        src_view_desc.type = src_tex->textureType();
+        src_view_desc.arraySize = 1;
+        src_view_desc.firstArraySlice = src_slice;
+        src_view_desc.miplevelCount = 1;
+        src_view_desc.firstMiplevel = 0;
+
+        TextureViewDescriptor dst_view_desc;
+        dst_view_desc.format = dst_tex->pixelFormat();
+        dst_view_desc.type = WMTTextureType2D;
+        dst_view_desc.arraySize = 1;
+        dst_view_desc.firstArraySlice = 0;
+        dst_view_desc.miplevelCount = 1;
+        dst_view_desc.firstMiplevel = 0;
+
+        auto src_view = src_tex->createView(src_view_desc);
+        auto dst_view = dst_tex->createView(dst_view_desc);
+        enc.resolveDepthTexture(std::move(src_tex), src_view, std::move(dst_tex), dst_view);
+      });
+      if (!auto_depth_msaa_logged_) {
+        Logger::info(str::format(
+            "DXMT_AUTO_DEPTH: resolving MSAA depth buffer (",
+            src.width, "x", src.height, " samples=", src.sample_count, " format=", src.format, ")"));
+        auto_depth_msaa_logged_ = true;
+      }
+    }
     slot.clear_depth = src.clear_depth;
     slot.valid = true;
     return true;
@@ -238,15 +278,8 @@ class MTLD3D11ImmediateContext : public ImmediateContextBase, public IDXMTNative
     if (AutoDepthInspectDsv(pDSV, tex, desc, subresource)) {
       if (auto *entry = AutoDepthFindOrInsert(tex.ptr(), desc, subresource)) {
         if (entry->draw_count >= kAutoDepthMinDraws) {
-          if (entry->sample_count == 1) {
-            AutoDepthCopyIntoSlot(auto_depth_snapshots_[auto_depth_next_slot_], *entry);
-            auto_depth_next_slot_ ^= 1;
-          } else if (!auto_depth_msaa_logged_) {
-            Logger::info(str::format(
-                "DXMT_AUTO_DEPTH: skipping MSAA depth buffer (",
-                entry->width, "x", entry->height, " samples=", entry->sample_count, ")"));
-            auto_depth_msaa_logged_ = true;
-          }
+          AutoDepthCopyIntoSlot(auto_depth_snapshots_[auto_depth_next_slot_], *entry);
+          auto_depth_next_slot_ ^= 1;
         }
         entry->draw_count = 0;
         entry->clear_depth = Depth;
@@ -1015,7 +1048,7 @@ public:
     // 1. Prefer an active (un-cleared) eye-sized depth buffer with enough 3D draws.
     AutoDepthTrackedDsv *best = nullptr;
     for (auto &entry : auto_depth_tracked_) {
-      if (!entry.tex || entry.sample_count != 1 || entry.draw_count < kAutoDepthMinDraws)
+      if (!entry.tex || entry.draw_count < kAutoDepthMinDraws)
         continue;
       if (!dims_match(entry.width, entry.height))
         continue;
