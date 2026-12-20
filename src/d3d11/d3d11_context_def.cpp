@@ -446,6 +446,14 @@ public:
 
   virtual void DebugDumpExternalTarget() override {}
 
+  HRESULT GetAutoDepthForEye(
+      UINT, UINT, UINT, ID3D11Texture2D **ppTexture, FLOAT *pClearDepth
+  ) override {
+    if (ppTexture) *ppTexture = nullptr;
+    if (pClearDepth) *pClearDepth = 1.0f;
+    return E_NOTIMPL;
+  }
+
   virtual void WaitUntilGPUIdle() override{
       // nop
   };
